@@ -1,0 +1,305 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated FPL Oracle manager profile, confirmed FPL Manager ID, and Pro subscription status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Verified account email address (PII)."
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Display name of the manager."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin", "manager"],
+          "description": "Account access role. Only admins can modify."
+        },
+        "fplManagerId": {
+          "type": "integer",
+          "description": "Confirmed official FPL Manager ID (null until confirmed)."
+        },
+        "fplTeamName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Official FPL team name linked to fplManagerId."
+        },
+        "fplManagerName": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Official FPL manager full name linked to fplManagerId."
+        },
+        "isPro": {
+          "type": "boolean",
+          "description": "Whether Pro Pass access is active. Strictly admin-controlled in Firestore."
+        },
+        "proPlanName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Name of active Pro plan (null when Free Tier)."
+        },
+        "proReceiptRef": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Confirmed payment receipt reference tied to Pro access."
+        },
+        "paystackReference": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional Paystack transaction reference verified server-side on login."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the account profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "uid",
+        "email",
+        "fullName",
+        "role",
+        "isPro",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TransferClaim": {
+      "title": "TransferClaim",
+      "description": "Direct Nigerian bank transfer payment claim awaiting Admin verification against live bank statement.",
+      "type": "object",
+      "properties": {
+        "claimId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique claim reference ID matching the document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the customer who submitted the claim."
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["monthly", "season"],
+          "description": "Selected subscription plan."
+        },
+        "planName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Human-readable name of the selected plan."
+        },
+        "amountNgn": {
+          "type": "integer",
+          "description": "Expected transfer amount in Nigerian Naira (1000 or 6500)."
+        },
+        "fullName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Customer full name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Customer receipt email address (PII)."
+        },
+        "whatsappNumber": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 24,
+          "description": "Customer WhatsApp number for verification contact (PII)."
+        },
+        "senderAccountName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120,
+          "description": "Exact bank account name used to send the transfer."
+        },
+        "bankUsed": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60,
+          "description": "Nigerian bank used by the customer."
+        },
+        "receiptNote": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional bank session ID, narration, or receipt filename."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending_verification", "confirmed", "rejected"],
+          "description": "Admin verification state. Always created as pending_verification."
+        },
+        "decisionNote": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Admin note explaining confirmation or rejection."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the transfer claim was submitted."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last status update."
+        },
+        "decidedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the admin confirmed or rejected the claim."
+        }
+      },
+      "required": [
+        "claimId",
+        "userId",
+        "planId",
+        "planName",
+        "amountNgn",
+        "fullName",
+        "email",
+        "whatsappNumber",
+        "senderAccountName",
+        "bankUsed",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConfirmedPayment": {
+      "title": "ConfirmedPayment",
+      "description": "Immutable confirmed payment receipt used for permanent Pro verification and Admin revenue calculations.",
+      "type": "object",
+      "properties": {
+        "paymentId": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique payment reference matching document ID."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the paying customer."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Customer email address (PII)."
+        },
+        "planId": {
+          "type": "string",
+          "enum": ["monthly", "season"],
+          "description": "Paid subscription plan ID."
+        },
+        "planName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "description": "Paid plan name."
+        },
+        "amountNgn": {
+          "type": "integer",
+          "description": "Confirmed payment amount in Naira."
+        },
+        "channel": {
+          "type": "string",
+          "enum": [
+            "Direct Bank Transfer",
+            "Card",
+            "Bank Transfer",
+            "USSD",
+            "Apple / Google Pay"
+          ],
+          "description": "Confirmed payment channel."
+        },
+        "merchantName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "description": "Merchant name shown on receipt."
+        },
+        "billingTerms": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 160,
+          "description": "Billing terms shown on receipt."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["live", "test"],
+          "description": "Payment verification mode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when payment was confirmed."
+        }
+      },
+      "required": [
+        "paymentId",
+        "userId",
+        "email",
+        "planId",
+        "planName",
+        "amountNgn",
+        "channel",
+        "merchantName",
+        "billingTerms",
+        "mode",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account profiles, confirmed FPL team links, and admin-controlled Pro access flags."
+    },
+    "/transferClaims/{claimId}": {
+      "schema": { "$ref": "#/entities/TransferClaim" },
+      "description": "Customer bank transfer claims queued for admin statement confirmation."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/ConfirmedPayment" },
+      "description": "Admin-confirmed payment receipts powering permanent revenue totals and customer receipts."
+    }
+  }
+}

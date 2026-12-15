@@ -1,0 +1,346 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Primitives
+    // -------------------------------------------------------------------------
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'dahagames72@gmail.com' ||
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        )
+      );
+    }
+
+    function isOptionalString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isOptionalIdString(val, maxLen) {
+      return val == null || (val is string && val.size() >= 1 && val.size() <= maxLen && val.matches('^[a-zA-Z0-9_\\-]+$'));
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Synchronized with firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'email',
+          'fullName',
+          'role',
+          'fplManagerId',
+          'fplTeamName',
+          'fplManagerName',
+          'isPro',
+          'proPlanName',
+          'proReceiptRef',
+          'paystackReference',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'email',
+          'fullName',
+          'role',
+          'fplManagerId',
+          'fplTeamName',
+          'fplManagerName',
+          'isPro',
+          'proPlanName',
+          'proReceiptRef',
+          'paystackReference',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100 &&
+        data.role in ['admin', 'manager'] &&
+        (data.fplManagerId == null || (data.fplManagerId is int && data.fplManagerId > 0 && data.fplManagerId <= 99999999)) &&
+        isOptionalString(data.fplTeamName, 100) &&
+        isOptionalString(data.fplManagerName, 100) &&
+        data.isPro is bool &&
+        isOptionalString(data.proPlanName, 80) &&
+        isOptionalIdString(data.proReceiptRef, 64) &&
+        isOptionalIdString(data.paystackReference, 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidTransferClaim(data, claimId) {
+      return data.keys().hasAll([
+          'claimId',
+          'userId',
+          'planId',
+          'planName',
+          'amountNgn',
+          'fullName',
+          'email',
+          'whatsappNumber',
+          'senderAccountName',
+          'bankUsed',
+          'receiptNote',
+          'status',
+          'decisionNote',
+          'createdAt',
+          'updatedAt',
+          'decidedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'claimId',
+          'userId',
+          'planId',
+          'planName',
+          'amountNgn',
+          'fullName',
+          'email',
+          'whatsappNumber',
+          'senderAccountName',
+          'bankUsed',
+          'receiptNote',
+          'status',
+          'decisionNote',
+          'createdAt',
+          'updatedAt',
+          'decidedAt'
+        ]) &&
+        data.claimId is string && data.claimId == claimId && data.claimId.size() >= 6 && data.claimId.size() <= 64 && data.claimId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId is string && isValidId(data.userId) &&
+        data.planId in ['monthly', 'season'] &&
+        data.planName is string && data.planName.size() >= 2 && data.planName.size() <= 80 &&
+        data.amountNgn is int &&
+        ((data.planId == 'monthly' && data.amountNgn == 1000) || (data.planId == 'season' && data.amountNgn == 6500)) &&
+        data.fullName is string && data.fullName.size() >= 2 && data.fullName.size() <= 100 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.whatsappNumber is string && data.whatsappNumber.size() >= 8 && data.whatsappNumber.size() <= 24 &&
+        data.senderAccountName is string && data.senderAccountName.size() >= 2 && data.senderAccountName.size() <= 120 &&
+        data.bankUsed is string && data.bankUsed.size() >= 2 && data.bankUsed.size() <= 60 &&
+        isOptionalString(data.receiptNote, 120) &&
+        data.status in ['pending_verification', 'confirmed', 'rejected'] &&
+        isOptionalString(data.decisionNote, 240) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        (data.decidedAt == null || data.decidedAt is timestamp);
+    }
+
+    function isValidConfirmedPayment(data, paymentId) {
+      return data.keys().hasAll([
+          'paymentId',
+          'userId',
+          'email',
+          'planId',
+          'planName',
+          'amountNgn',
+          'channel',
+          'merchantName',
+          'billingTerms',
+          'mode',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'paymentId',
+          'userId',
+          'email',
+          'planId',
+          'planName',
+          'amountNgn',
+          'channel',
+          'merchantName',
+          'billingTerms',
+          'mode',
+          'createdAt'
+        ]) &&
+        data.paymentId is string && data.paymentId == paymentId && data.paymentId.size() >= 6 && data.paymentId.size() <= 64 && data.paymentId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId is string && isValidId(data.userId) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 160 &&
+        data.planId in ['monthly', 'season'] &&
+        data.planName is string && data.planName.size() >= 2 && data.planName.size() <= 80 &&
+        data.amountNgn is int && data.amountNgn > 0 && data.amountNgn <= 10000000 &&
+        data.channel in ['Direct Bank Transfer', 'Card', 'Bank Transfer', 'USSD', 'Apple / Google Pay'] &&
+        data.merchantName is string && data.merchantName.size() >= 2 && data.merchantName.size() <= 100 &&
+        data.billingTerms is string && data.billingTerms.size() >= 2 && data.billingTerms.size() <= 160 &&
+        data.mode in ['live', 'test'] &&
+        data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 1: /users/{userId} (PII Isolated, Zero Self-Granted Pro)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (
+        request.auth.uid == userId || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        existing().uid == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (
+            request.auth.uid == userId &&
+            incoming().email == request.auth.token.email &&
+            incoming().role == 'manager' &&
+            incoming().isPro == false &&
+            incoming().proPlanName == null &&
+            incoming().proReceiptRef == null
+          ) ||
+          isAdmin()
+        );
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Tier 1: Verified Admin can grant/revoke Pro or update FPL ID
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName',
+              'role',
+              'fplManagerId',
+              'fplTeamName',
+              'fplManagerName',
+              'isPro',
+              'proPlanName',
+              'proReceiptRef',
+              'paystackReference',
+              'updatedAt'
+            ])
+          ) ||
+          // Tier 2: Account owner can ONLY link FPL team or save Paystack ref (never Pro/role)
+          (
+            request.auth.uid == userId &&
+            incoming().email == existing().email &&
+            incoming().role == existing().role &&
+            incoming().isPro == existing().isPro &&
+            incoming().proPlanName == existing().proPlanName &&
+            incoming().proReceiptRef == existing().proReceiptRef &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fullName',
+              'fplManagerId',
+              'fplTeamName',
+              'fplManagerName',
+              'paystackReference',
+              'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(userId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 2: /transferClaims/{claimId} (Admin-Verified Bank Transfer Gate)
+    // -------------------------------------------------------------------------
+    match /transferClaims/{claimId} {
+      allow get: if isVerifiedUser() && isValidId(claimId) && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(claimId) &&
+        isValidTransferClaim(incoming(), claimId) &&
+        incoming().userId == request.auth.uid &&
+        incoming().status == 'pending_verification' &&
+        incoming().decisionNote == null &&
+        incoming().decidedAt == null &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isVerifiedUser() &&
+        isValidId(claimId) &&
+        isValidTransferClaim(incoming(), claimId) &&
+        incoming().claimId == existing().claimId &&
+        incoming().userId == existing().userId &&
+        incoming().planId == existing().planId &&
+        incoming().amountNgn == existing().amountNgn &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().decidedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'decisionNote',
+          'decidedAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(claimId) && isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 3: /payments/{paymentId} (Admin-Confirmed Revenue Ledger)
+    // -------------------------------------------------------------------------
+    match /payments/{paymentId} {
+      allow get: if isVerifiedUser() && isValidId(paymentId) && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+
+      allow list: if isVerifiedUser() && (
+        existing().userId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isVerifiedUser() &&
+        isValidId(paymentId) &&
+        isValidConfirmedPayment(incoming(), paymentId) &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(paymentId) &&
+        isValidConfirmedPayment(incoming(), paymentId) &&
+        incoming().paymentId == existing().paymentId &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'planName',
+          'billingTerms',
+          'mode'
+        ]);
+
+      allow delete: if isVerifiedUser() && isValidId(paymentId) && isAdmin();
+    }
+  }
+}
