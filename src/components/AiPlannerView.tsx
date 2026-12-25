@@ -8,6 +8,8 @@ import {
   Flame,
   Grid3X3,
   Lock,
+  Minus,
+  Plus,
   RefreshCw,
   RotateCcw,
   Share2,
@@ -17,17 +19,21 @@ import type {
   BootstrapPayload,
   FPLPlayer,
   FPLTeam,
-  GameweekHistoryEntry,
   ManagerProfile,
 } from '../types/fpl.ts';
 import {
   computeChipAdvisor,
-  formatOneDecimal,
+  computeMultiTransferPlan,
+  formatPointsRange,
+  formatWhole,
   getUpcomingFixturesForTeam,
   type ChipKey,
 } from '../utils/fplEngine.ts';
+import { fetchManagerHistoryWithFallback } from '../utils/clientFplFallback.ts';
 import { buildChipPlanWhatsAppUrl, exportChipRoadmapPng } from '../utils/shareCard.ts';
 import { FdrBadge, TeamNewsBadge } from './PlayerBadges.tsx';
+import { CaptainShieldSwordPanel } from './CaptainShieldSwordPanel.tsx';
+import { FixtureSwingRotationPanel } from './FixtureSwingRotationPanel.tsx';
 
 interface AiPlannerViewProps {
   bootstrap: BootstrapPayload;
@@ -78,18 +84,30 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
   const [officialChips, setOfficialChips] = useState<Record<ChipKey, boolean> | null>(null);
   const [playedChipGw, setPlayedChipGw] = useState<Partial<Record<ChipKey, number>>>({});
   const [chipHistorySource, setChipHistorySource] = useState<'loading' | 'live' | 'snapshot'>('loading');
+  const [syncedFreeTransfers, setSyncedFreeTransfers] = useState<number>(
+    Math.max(1, Math.min(5, manager.freeTransfers || 1))
+  );
+  const [manualFtOverride, setManualFtOverride] = useState<number | null>(null);
 
-  // Auto-detect used chips directly from the manager's official FPL season history
+  useEffect(() => {
+    setSyncedFreeTransfers(Math.max(1, Math.min(5, manager.freeTransfers || 1)));
+    setManualFtOverride(null);
+  }, [manager.id, manager.freeTransfers]);
+
+  // Auto-detect used chips & synced Free Transfers directly from official FPL season history
   useEffect(() => {
     let active = true;
     setChipHistorySource('loading');
 
-    fetch(`/api/fpl/manager/${manager.id}/history`, { cache: 'no-store' })
-      .then((res) => (res.ok ? res.json() : null))
-      .then((payload: { history?: GameweekHistoryEntry[]; isLive?: boolean } | null) => {
-        if (!active || !payload || !Array.isArray(payload.history)) {
+    fetchManagerHistoryWithFallback(manager.id, bootstrap.events)
+      .then((payload) => {
+        if (!active || !payload || !Array.isArray(payload.history) || payload.history.length === 0) {
           if (active) setChipHistorySource('snapshot');
           return;
+        }
+
+        if (typeof payload.freeTransfers === 'number' && payload.freeTransfers >= 1) {
+          setSyncedFreeTransfers(Math.max(1, Math.min(5, payload.freeTransfers)));
         }
 
         const detected: Record<ChipKey, boolean> = { ...DEFAULT_AVAILABLE_CHIPS };
@@ -135,7 +153,7 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
     return () => {
       active = false;
     };
-  }, [manager.id, manager.activeChip, bootstrap.currentGw, bootstrap.nextGw]);
+  }, [manager.id, manager.activeChip, bootstrap.currentGw, bootstrap.nextGw, bootstrap.events]);
 
   const hasManualOverride = useMemo(() => {
     if (!officialChips) return false;
@@ -170,8 +188,6 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
     if (Number.isNaN(d.getTime())) return 'Live';
     return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   }, [bootstrap.lastUpdated]);
-
-  const ownedSet = useMemo(() => new Set(manager.picks.map((p) => p.playerId)), [manager.picks]);
 
   // Interactive Premier League Chip Adviser (Best Week + Best Upcoming Backup Week)
   const chipAdvisor = useMemo(
@@ -219,56 +235,37 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
     setGeneratedNote('Downloaded your high-resolution FPL Oracle Chip Roadmap card (PNG).');
   };
 
-  // Top AI Transfer Recommendations
-  const transferRecs = useMemo(() => {
-    const squadPlayers = manager.picks
-      .map((pk) => playersById.get(pk.playerId))
-      .filter((p): p is FPLPlayer => Boolean(p))
-      .sort((a, b) => {
-        const aScore = a.xPts - (a.status !== 'a' ? 3.5 : 0);
-        const bScore = b.xPts - (b.status !== 'a' ? 3.5 : 0);
-        return aScore - bScore;
-      });
+  const effectiveFt = manualFtOverride ?? syncedFreeTransfers;
 
-    const recs: Array<{
-      outPlayer: FPLPlayer;
-      inPlayer: FPLPlayer;
-      gain1Gw: number;
-      gain5Gw: number;
-      reason: string;
-    }> = [];
+  const adjustFreeTransfers = (delta: number) => {
+    const next = Math.max(1, Math.min(5, effectiveFt + delta));
+    setManualFtOverride(next === syncedFreeTransfers ? null : next);
+  };
 
-    for (const outP of squadPlayers.slice(0, 5)) {
-      const budget = manager.bank + outP.price;
-      const bestIn = bootstrap.players
-        .filter(
-          (cand) =>
-            cand.elementType === outP.elementType &&
-            !ownedSet.has(cand.id) &&
-            cand.status === 'a' &&
-            cand.price <= budget &&
-            cand.xPts > outP.xPts + 0.3
-        )
-        .sort((a, b) => b.xPts - a.xPts)[0];
-
-      if (bestIn) {
-        const g1 = bestIn.xPts - outP.xPts;
-        recs.push({
-          outPlayer: outP,
-          inPlayer: bestIn,
-          gain1Gw: g1,
-          gain5Gw: g1 * 4.4,
-          reason:
-            outP.status !== 'a'
-              ? `${outP.webName} flagged (${outP.news || 'injury doubt'}) — switch to nailed ${bestIn.webName}`
-              : `Superior 5-GW xPts trajectory (+${formatOneDecimal(g1 * 4.4)} xPts) within £${budget.toFixed(1)}m`,
-        });
-      }
-      if (recs.length >= 3) break;
-    }
-
-    return recs;
-  }, [manager.picks, manager.bank, playersById, bootstrap.players, ownedSet]);
+  // Multi-Transfer Plan synced to the manager's exact available Free Transfers (1–5 FT)
+  const transferPlan = useMemo(
+    () =>
+      computeMultiTransferPlan({
+        freeTransfers: effectiveFt,
+        bank: manager.bank,
+        picks: manager.picks,
+        allPlayers: bootstrap.players,
+        playersById,
+        teamsById,
+        fixtures: bootstrap.fixtures,
+        nextGw: bootstrap.nextGw,
+      }),
+    [
+      effectiveFt,
+      manager.bank,
+      manager.picks,
+      bootstrap.players,
+      playersById,
+      teamsById,
+      bootstrap.fixtures,
+      bootstrap.nextGw,
+    ]
+  );
 
   // Captaincy Predictor Top 5
   const captainCandidates = useMemo(() => {
@@ -307,16 +304,19 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
 
   const handleGenerateBestXI = () => {
     if (!isPro) {
-      onRequestPro('AI Optimal XI & Multi-GW Transfer Engine');
+      onRequestPro('AI Optimal XI & Multi-FT Transfer Engine');
       return;
     }
     const topCap = captainCandidates[0];
+    const movesToExecute = transferPlan.moves.slice(0, transferPlan.recommendedCount);
+    const moveSummary =
+      movesToExecute.length > 0
+        ? movesToExecute.map((m) => `${m.outPlayer.webName} → ${m.inPlayer.webName}`).join(', ')
+        : `Roll ${effectiveFt} FT`;
     setGeneratedNote(
-      `Optimal GW ${bootstrap.nextGw} strategy locked: Captain ${topCap?.player.webName ?? 'top mid'} (${formatOneDecimal(
-        topCap?.doubledXpts ?? 0
-      )} xPts) and execute ${transferRecs[0]?.outPlayer.webName ?? 'weakest slot'} → ${
-        transferRecs[0]?.inPlayer.webName ?? 'top upgrade'
-      } (+${formatOneDecimal(transferRecs[0]?.gain5Gw ?? 0)} 5-GW xPts).`
+      `GW ${bootstrap.nextGw} Pro Plan (${effectiveFt} FT): ${transferPlan.verdictHeadline}. Moves: ${moveSummary}. Captain ${
+        topCap?.player.webName ?? 'top mid'
+      } (${formatPointsRange(topCap?.doubledXpts ?? 0)} xPts).`
     );
   };
 
@@ -526,7 +526,7 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
                           GW {chip.bestWeek.gw}
                         </span>
                         <span className="text-xs font-semibold text-emerald-400">
-                          +{formatOneDecimal(chip.bestWeek.projectedGain)} xP
+                          +{formatWhole(chip.bestWeek.projectedGain)} xP
                         </span>
                       </div>
                     </div>
@@ -554,7 +554,7 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
                           GW {chip.backupWeek.gw}
                         </span>
                         <span className="text-xs text-sky-300">
-                          +{formatOneDecimal(chip.backupWeek.projectedGain)} xP
+                          +{formatWhole(chip.backupWeek.projectedGain)} xP
                         </span>
                       </div>
                     </div>
@@ -574,60 +574,197 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
 
       {/* Grid: AI Transfer Planner + Captaincy Predictor */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* 1. AI Transfer Planner (1st recommendation visible free; full list Pro-gated) */}
+        {/* 1. AI Transfer Planner (Synced to exact 1-5 Free Transfers; Move #1 free preview, full multi-move plan Pro) */}
         <section className="rounded-xl border border-slate-800 bg-[#11192C] p-5 flex flex-col justify-between">
-          <div>
-            <div className="flex items-center justify-between mb-4">
-              <div className="flex items-center gap-2">
-                <Flame className="h-4.5 w-4.5 text-emerald-400" />
-                <h2 className="font-display text-base font-semibold text-white">
-                  AI Transfer Planner
-                </h2>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Flame className="h-4.5 w-4.5 text-emerald-400" />
+                  <h2 className="font-display text-base font-semibold text-white">
+                    AI Transfer Planner
+                  </h2>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Synced {syncedFreeTransfers} FT · £{formatWhole(manager.bank)}m ITB · 3-per-club checked
+                </p>
               </div>
-              <span className="text-xs text-slate-400 font-mono">
-                Budget £{manager.bank.toFixed(1)}m · {manager.freeTransfers} FT
-              </span>
-            </div>
 
-            <div className="space-y-3">
-              {transferRecs.map((rec, idx) => {
-                const locked = !isPro && idx > 0;
-                return (
-                  <div
-                    key={`${rec.outPlayer.id}-${rec.inPlayer.id}`}
-                    className="relative rounded-lg border border-slate-800 bg-slate-950/75 p-3.5 overflow-hidden"
+              {/* Compact FT Sync + Optional Manual Adjuster (1-5 FT) */}
+              <div className="flex flex-col items-end gap-1">
+                <div className="inline-flex items-center rounded-lg border border-slate-700 bg-slate-950/90 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => adjustFreeTransfers(-1)}
+                    disabled={effectiveFt <= 1}
+                    aria-label="Decrease free transfers"
+                    className="rounded-md p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-not-allowed"
                   >
-                    <div className={locked ? 'blur-sm select-none pointer-events-none' : ''}>
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 text-sm font-semibold">
-                          <TeamNewsBadge player={rec.outPlayer} compact />
-                          <span className="text-rose-300">{rec.outPlayer.webName}</span>
-                          <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
-                          <span className="text-emerald-300">{rec.inPlayer.webName}</span>
-                        </div>
-                        <span className="font-mono text-xs font-bold text-emerald-400 tabular-nums">
-                          +{formatOneDecimal(rec.gain5Gw)} 5-GW xP
-                        </span>
-                      </div>
-                      <p className="mt-1.5 text-xs text-slate-400">{rec.reason}</p>
-                    </div>
-
-                    {locked && (
-                      <div className="absolute inset-0 flex items-center justify-center bg-slate-950/55">
-                        <button
-                          type="button"
-                          onClick={() => onRequestPro('Full AI Transfer Planner')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-600/90 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg transition-colors cursor-pointer"
-                        >
-                          <Lock className="h-3.5 w-3.5" />
-                          Unlock with Pro
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                  <span className="px-2.5 font-mono text-xs font-semibold text-emerald-300 tabular-nums">
+                    {effectiveFt} FT
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => adjustFreeTransfers(1)}
+                    disabled={effectiveFt >= 5}
+                    aria-label="Increase free transfers"
+                    className="rounded-md p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                {manualFtOverride !== null && (
+                  <button
+                    type="button"
+                    onClick={() => setManualFtOverride(null)}
+                    className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    <RotateCcw className="h-2.5 w-2.5" />
+                    Reset to synced {syncedFreeTransfers} FT
+                  </button>
+                )}
+              </div>
             </div>
+
+            {/* Pro Multi-Transfer Strategy Verdict */}
+            <div className="relative rounded-lg border border-slate-800 bg-slate-950/85 p-3.5 overflow-hidden">
+              <div className={!isPro ? 'blur-sm select-none pointer-events-none' : ''}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs sm:text-sm font-semibold text-white">
+                    <span className="font-mono text-[11px] uppercase tracking-wider text-emerald-400 mr-2">
+                      Pro Verdict
+                    </span>
+                    {transferPlan.verdictHeadline}
+                  </p>
+                  {transferPlan.recommendedCount > 0 && (
+                    <span className="font-mono text-xs font-semibold text-sky-300 tabular-nums">
+                      £{formatWhole(transferPlan.finalBank)}m ITB after
+                    </span>
+                  )}
+                </div>
+                <p className="mt-1 text-xs text-slate-400 leading-relaxed">
+                  {transferPlan.verdictSummary}
+                </p>
+              </div>
+
+              {!isPro && (
+                <div className="absolute inset-0 flex items-center justify-between gap-3 bg-slate-950/65 px-3.5">
+                  <span className="text-xs text-slate-200">
+                    Unlock your synced {effectiveFt}-FT Roll-vs-Use verdict &amp; combined budget plan
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onRequestPro(`Pro ${effectiveFt}-FT Transfer Action Plan`)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/40 bg-indigo-600/90 hover:bg-indigo-500 px-2.5 py-1.5 text-xs font-semibold text-white whitespace-nowrap transition-colors cursor-pointer"
+                  >
+                    <Lock className="h-3 w-3" />
+                    Unlock Pro
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Step-by-Step Transfer Moves */}
+            {transferPlan.moves.length === 0 ? (
+              <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 text-center">
+                <p className="text-sm font-medium text-emerald-300">
+                  Roll Your {effectiveFt} Free Transfer{effectiveFt === 1 ? '' : 's'}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  No transfer beats your current 15-man squad by enough 5-GW xPts. Save your FT to enter GW {bootstrap.nextGw + 1} with {Math.min(5, effectiveFt + 1)} FT.
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {transferPlan.moves.map((move, idx) => {
+                  const locked = !isPro && idx > 0;
+                  const isRecommended = idx < transferPlan.recommendedCount;
+                  const urgencyColor =
+                    move.urgency === 'urgent'
+                      ? 'text-rose-400'
+                      : move.urgency === 'upgrade'
+                      ? 'text-emerald-400'
+                      : 'text-slate-400';
+                  const urgencyLabel =
+                    move.urgency === 'urgent'
+                      ? 'Urgent Fix'
+                      : move.urgency === 'upgrade'
+                      ? 'Recommended'
+                      : 'Optional / Roll';
+
+                  return (
+                    <div
+                      key={`${move.step}-${move.outPlayer.id}-${move.inPlayer.id}`}
+                      className={`relative rounded-lg border p-3.5 overflow-hidden ${
+                        isRecommended
+                          ? 'border-slate-700/90 bg-slate-950/80'
+                          : 'border-slate-800/80 bg-slate-950/50'
+                      }`}
+                    >
+                      <div className={locked ? 'blur-sm select-none pointer-events-none' : ''}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-sm font-semibold min-w-0">
+                            <span className="font-mono text-[11px] font-bold text-slate-400">
+                              #{move.step}
+                            </span>
+                            <TeamNewsBadge player={move.outPlayer} compact />
+                            <span className="text-rose-300 truncate">
+                              {move.outPlayer.webName}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 tabular-nums">
+                              £{formatWhole(move.outPlayer.price)}m
+                            </span>
+                            <ArrowRight className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                            <span className="text-emerald-300 truncate">
+                              {move.inPlayer.webName}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                              £{formatWhole(move.inPlayer.price)}m
+                            </span>
+                          </div>
+                          <span className="font-mono text-xs font-bold text-emerald-400 tabular-nums shrink-0">
+                            +{formatWhole(move.gain5Gw)} 5-GW xP
+                          </span>
+                        </div>
+
+                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <span className={`font-medium ${urgencyColor}`}>{urgencyLabel}</span>
+                          <span className="font-mono text-slate-400 tabular-nums">
+                            {Math.round(move.priceDelta) > 0
+                              ? `Cost £${formatWhole(move.priceDelta)}m`
+                              : Math.round(move.priceDelta) < 0
+                              ? `Frees £${formatWhole(Math.abs(move.priceDelta))}m`
+                              : 'Even swap'}{' '}
+                            · Bank after: £{formatWhole(move.remainingBankAfter)}m
+                          </span>
+                        </div>
+
+                        <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
+                          {move.reason}
+                        </p>
+                      </div>
+
+                      {locked && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/60">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onRequestPro(`Unlock Full ${effectiveFt}-FT Transfer Plan`)
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-400/40 bg-indigo-600/90 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white shadow-lg transition-colors cursor-pointer"
+                          >
+                            <Lock className="h-3.5 w-3.5" />
+                            Unlock Move #{move.step} with Pro
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </section>
 
@@ -689,7 +826,7 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
                         />
                       )}
                       <span className="font-mono text-sm font-bold text-emerald-400 tabular-nums">
-                        {formatOneDecimal(item.doubledXpts)} xP
+                        {formatPointsRange(item.doubledXpts)} xP
                       </span>
                     </div>
                   </div>
@@ -715,6 +852,16 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
           </div>
         </section>
       </div>
+
+      {/* 2b. Captaincy Shield vs. Sword Risk Calculator */}
+      <CaptainShieldSwordPanel
+        bootstrap={bootstrap}
+        manager={manager}
+        playersById={playersById}
+        teamsById={teamsById}
+        isPro={isPro}
+        onRequestPro={onRequestPro}
+      />
 
       {/* 3. 5-GW Fixture Difficulty Heatmap */}
       <section className="rounded-xl border border-slate-800 bg-[#11192C] overflow-hidden">
@@ -770,7 +917,7 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
                       </span>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono font-semibold text-slate-200 tabular-nums">
-                      {row.avgFdr.toFixed(1)}
+                      {formatWhole(row.avgFdr)}
                     </td>
                     {row.next5.map((f, fIdx) => (
                       <td key={`${row.team.id}-${f.gw}-${fIdx}`} className="px-2 py-2 text-center">
@@ -789,6 +936,14 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
           </table>
         </div>
       </section>
+
+      {/* 4. Fixture Swing Radar & Rotating Defender/GK Pairs */}
+      <FixtureSwingRotationPanel
+        bootstrap={bootstrap}
+        teamsById={teamsById}
+        isPro={isPro}
+        onRequestPro={onRequestPro}
+      />
     </div>
   );
 };

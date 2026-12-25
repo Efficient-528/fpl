@@ -27,11 +27,14 @@ service cloud.firestore {
     }
 
     function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        request.auth.token.email.size() >= 3;
     }
 
     function isAdmin() {
       return isVerifiedUser() && (
+        request.auth.token.email == 'devbytehq247@gmail.com' ||
         request.auth.token.email == 'dahagames72@gmail.com' ||
         (
           exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
@@ -79,6 +82,10 @@ service cloud.firestore {
           'proPlanName',
           'proReceiptRef',
           'paystackReference',
+          'trialUsed',
+          'trialStartGw',
+          'trialEndGw',
+          'trialActivatedAt',
           'createdAt',
           'updatedAt'
         ]) &&
@@ -93,6 +100,41 @@ service cloud.firestore {
         isOptionalString(data.proPlanName, 80) &&
         isOptionalIdString(data.proReceiptRef, 64) &&
         isOptionalIdString(data.paystackReference, 64) &&
+        (!('trialUsed' in data) || data.trialUsed is bool) &&
+        (!('trialStartGw' in data) || data.trialStartGw == null || (data.trialStartGw is int && data.trialStartGw >= 1 && data.trialStartGw <= 38)) &&
+        (!('trialEndGw' in data) || data.trialEndGw == null || (data.trialEndGw is int && data.trialEndGw >= 1 && data.trialEndGw <= 38)) &&
+        (!('trialActivatedAt' in data) || data.trialActivatedAt == null || data.trialActivatedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidSavedProjectedSquad(data, userId, draftId) {
+      return data.keys().hasAll([
+          'draftId',
+          'userId',
+          'fplManagerId',
+          'gameweek',
+          'picks',
+          'slotOverrides',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'draftId',
+          'userId',
+          'fplManagerId',
+          'gameweek',
+          'picks',
+          'slotOverrides',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.draftId is string && data.draftId == draftId && data.draftId.size() >= 4 && data.draftId.size() <= 64 && data.draftId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.userId is string && data.userId == userId && isValidId(data.userId) &&
+        data.fplManagerId is int && data.fplManagerId > 0 && data.fplManagerId <= 99999999 &&
+        data.gameweek is int && data.gameweek >= 1 && data.gameweek <= 38 &&
+        data.picks is list && data.picks.size() == 15 && data.picks[0] is map &&
+        data.slotOverrides is list && data.slotOverrides.size() <= 15 && (data.slotOverrides.size() == 0 || data.slotOverrides[0] is map) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -216,7 +258,11 @@ service cloud.firestore {
             incoming().role == 'manager' &&
             incoming().isPro == false &&
             incoming().proPlanName == null &&
-            incoming().proReceiptRef == null
+            incoming().proReceiptRef == null &&
+            (!('trialUsed' in incoming()) || incoming().trialUsed == false) &&
+            (!('trialStartGw' in incoming()) || incoming().trialStartGw == null) &&
+            (!('trialEndGw' in incoming()) || incoming().trialEndGw == null) &&
+            (!('trialActivatedAt' in incoming()) || incoming().trialActivatedAt == null)
           ) ||
           isAdmin()
         );
@@ -227,7 +273,7 @@ service cloud.firestore {
         incoming().uid == existing().uid &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Tier 1: Verified Admin can grant/revoke Pro or update FPL ID
+          // Tier 1: Verified Admin can grant/revoke Pro, manage trial, or update FPL ID
           (
             isAdmin() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -240,10 +286,14 @@ service cloud.firestore {
               'proPlanName',
               'proReceiptRef',
               'paystackReference',
+              'trialUsed',
+              'trialStartGw',
+              'trialEndGw',
+              'trialActivatedAt',
               'updatedAt'
             ])
           ) ||
-          // Tier 2: Account owner can ONLY link FPL team or save Paystack ref (never Pro/role)
+          // Tier 2A: Account owner can ONLY link FPL team or save Paystack ref (never Pro/role/trial)
           (
             request.auth.uid == userId &&
             incoming().email == existing().email &&
@@ -259,10 +309,83 @@ service cloud.firestore {
               'paystackReference',
               'updatedAt'
             ])
+          ) ||
+          // Tier 2B: One-time 4-GW Free Trial activation for new non-Pro accounts (max 4 GWs inclusive, never repeatable)
+          (
+            request.auth.uid == userId &&
+            incoming().email == existing().email &&
+            incoming().role == existing().role &&
+            incoming().isPro == existing().isPro &&
+            existing().isPro == false &&
+            incoming().proPlanName == existing().proPlanName &&
+            incoming().proReceiptRef == existing().proReceiptRef &&
+            (!('trialUsed' in existing()) || existing().trialUsed == false) &&
+            (!('trialEndGw' in existing()) || existing().trialEndGw == null) &&
+            incoming().trialUsed == true &&
+            incoming().trialStartGw is int &&
+            incoming().trialStartGw >= 1 &&
+            incoming().trialStartGw <= 38 &&
+            incoming().trialEndGw is int &&
+            incoming().trialEndGw >= incoming().trialStartGw &&
+            incoming().trialEndGw <= 38 &&
+            (incoming().trialEndGw - incoming().trialStartGw) <= 3 &&
+            incoming().trialActivatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'trialUsed',
+              'trialStartGw',
+              'trialEndGw',
+              'trialActivatedAt',
+              'updatedAt'
+            ])
           )
         );
 
-      allow delete: if isVerifiedUser() && isValidId(userId) && isAdmin();
+      allow delete: if isVerifiedUser() && isValidId(userId) && (
+        request.auth.uid == userId || isAdmin()
+      );
+
+      // -----------------------------------------------------------------------
+      // Subcollection 1A: /users/{userId}/savedSquads/{draftId}
+      // Owner-isolated Next-GW Projected Squad Drafts (Master Gate Enforced)
+      // -----------------------------------------------------------------------
+      match /savedSquads/{draftId} {
+        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(draftId) && (
+          request.auth.uid == userId || isAdmin()
+        );
+
+        allow list: if false;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(draftId) &&
+          isValidSavedProjectedSquad(incoming(), userId, draftId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (request.auth.uid == userId || isAdmin()) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(draftId) &&
+          isValidSavedProjectedSquad(incoming(), userId, draftId) &&
+          incoming().draftId == existing().draftId &&
+          incoming().userId == existing().userId &&
+          incoming().fplManagerId == existing().fplManagerId &&
+          incoming().gameweek == existing().gameweek &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (request.auth.uid == userId || isAdmin()) &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'picks',
+            'slotOverrides',
+            'updatedAt'
+          ]) &&
+          exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedUser() && isValidId(userId) && isValidId(draftId) && (
+          request.auth.uid == userId || isAdmin()
+        );
+      }
     }
 
     // -------------------------------------------------------------------------

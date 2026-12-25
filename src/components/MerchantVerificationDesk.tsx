@@ -184,9 +184,9 @@ export const MerchantVerificationDesk: React.FC<MerchantVerificationDeskProps> =
   };
 
   const bank = paymentConfig?.corporateBank ?? {
-    bankName: 'Moniepoint MFB',
-    accountNumber: '8029145620',
-    accountName: 'FPL Oracle Analytics Ltd',
+    bankName: 'OPAY',
+    accountNumber: '9133506422',
+    accountName: 'Abdullah Ademola Muideen Salaudeen',
   };
 
   const scripts: Array<{ id: string; shortcut: string; title: string; body: string }> = [

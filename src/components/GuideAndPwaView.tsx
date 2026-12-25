@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
 import type { PaymentConfigResponse } from '../types/fpl.ts';
+import { detectDefaultCurrency, getLocalPriceChangeWindow } from '../utils/locale.ts';
 import oracleCrestImg from '../assets/images/oracle_tactical_crest_1797342950111.jpg';
 
 interface GuideAndPwaViewProps {
@@ -25,6 +26,9 @@ export const GuideAndPwaView: React.FC<GuideAndPwaViewProps> = ({ onOpenUpgrade 
   const [imgFailed, setImgFailed] = useState(false);
   const [paymentConfig, setPaymentConfig] = useState<PaymentConfigResponse | null>(null);
   const [copiedAcct, setCopiedAcct] = useState(false);
+  const detectedCurrency = detectDefaultCurrency();
+  const [showNgnBankDetails, setShowNgnBankDetails] = useState(detectedCurrency === 'NGN');
+  const localPriceWindow = getLocalPriceChangeWindow();
 
   useEffect(() => {
     fetch('/api/payments/config')
@@ -55,9 +59,9 @@ export const GuideAndPwaView: React.FC<GuideAndPwaViewProps> = ({ onOpenUpgrade 
   };
 
   const bank = paymentConfig?.corporateBank ?? {
-    bankName: 'Moniepoint MFB',
-    accountNumber: '8029145620',
-    accountName: 'FPL Oracle Analytics Ltd',
+    bankName: 'OPAY',
+    accountNumber: '9133506422',
+    accountName: 'Abdullah Ademola Muideen Salaudeen',
   };
 
   const handleCopyAccount = () => {
@@ -107,76 +111,89 @@ export const GuideAndPwaView: React.FC<GuideAndPwaViewProps> = ({ onOpenUpgrade 
             <p className="font-mono text-emerald-400 font-bold">01. Select Your Plan</p>
             <p className="font-semibold text-white">Choose Monthly or Season Pass</p>
             <p className="text-slate-400 leading-relaxed">
-              Click <strong className="text-slate-200">Upgrade to Pro</strong> in the menu and pick either{' '}
-              <span className="font-mono text-white">₦1,000/mo</span> or the one-time{' '}
-              <span className="font-mono text-white">₦6,500</span> Full Season Pass.
+              Click <strong className="text-slate-200">Upgrade to Pro</strong> and pick Monthly (
+              <span className="font-mono text-white">₦1,000 / $4 / £3</span>) or the one-time Full Season Pass (
+              <span className="font-mono text-white">₦6,500 / $25 / £19</span>).
             </p>
           </div>
 
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-1.5">
             <p className="font-mono text-emerald-400 font-bold">02. Send Exact Payment</p>
             <p className="font-semibold text-white">
-              {paymentConfig?.liveConfigured ? 'Pay via Paystack or Bank Transfer' : 'Transfer to Verified Account'}
+              {paymentConfig?.liveConfigured ? 'Global Card, Wallet or Local Transfer' : 'Complete Verified Payment'}
             </p>
             <p className="text-slate-400 leading-relaxed">
               {paymentConfig?.liveConfigured
-                ? 'Pay instantly with Card, Bank Transfer, or USSD via Paystack—or send directly to the verified bank account below.'
-                : 'Transfer the exact amount to our verified account below and double-check the account name before confirming.'}
+                ? 'Pay instantly in USD, GBP, or NGN using Visa, Mastercard, Apple Pay, or local Nigerian channels.'
+                : 'Choose your currency at checkout (USD, GBP, or NGN) and follow the verified confirmation steps.'}
             </p>
           </div>
 
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-1.5">
-            <p className="font-mono text-emerald-400 font-bold">03. Submit Transfer Details</p>
-            <p className="font-semibold text-white">Log Sender Name &amp; Receipt</p>
+            <p className="font-mono text-emerald-400 font-bold">03. Instant Receipt Reference</p>
+            <p className="font-semibold text-white">Keep Your FPLO Reference</p>
             <p className="text-slate-400 leading-relaxed">
-              Enter the exact <strong className="text-slate-200">Sender Account Name</strong>,{' '}
-              <strong className="text-slate-200">Bank Used</strong>, WhatsApp number, and optionally attach your
-              transfer receipt to receive a <span className="font-mono text-sky-300">FPLO-TRF</span> reference.
+              Every verified checkout generates a unique <span className="font-mono text-sky-300">FPLO-</span>{' '}
+              reference you can use to restore Pro across phones, tablets, and laptops anytime.
             </p>
           </div>
 
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-1.5">
-            <p className="font-mono text-emerald-400 font-bold">04. Bank Confirmation</p>
-            <p className="font-semibold text-white">Pro Unlocks Automatically</p>
+            <p className="font-mono text-emerald-400 font-bold">04. Automatic Pro Unlock</p>
+            <p className="font-semibold text-white">Synced Across Every Device</p>
             <p className="text-slate-400 leading-relaxed">
-              Once our admin confirms your credit on our live bank statement (usually <strong className="text-slate-200">2–5 mins</strong>),
-              tap <strong className="text-slate-200">Check Confirmation Status</strong> to unlock Pro, your receipt, and direct WhatsApp access.
+              Once confirmed, your Pro Pass unlocks across all tabs—including Catch &amp; Defend mini-league
+              playbooks, 1-Click Wildcard drafts, and tonight&apos;s{' '}
+              <span className="font-mono text-slate-200">{localPriceWindow}</span> price-change radar.
             </p>
           </div>
         </div>
 
-        {/* Verified Payment Account Summary Box */}
-        <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <Building2 className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
-            <div className="space-y-1 text-xs">
-              <p className="font-semibold text-white">Official Verified Transfer Account</p>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300">
-                <span>
-                  Bank: <strong className="text-white">{bank.bankName}</strong>
-                </span>
-                <span>
-                  Account Number: <strong className="font-mono text-emerald-300">{bank.accountNumber}</strong>
-                </span>
-                <span>
-                  Account Name: <strong className="text-white">{bank.accountName}</strong>
-                </span>
+        {/* Nigerian Corporate Bank Transfer Box (Shown by default for NGN locale; optional toggle globally) */}
+        {showNgnBankDetails ? (
+          <div className="rounded-lg border border-slate-800 bg-slate-950/80 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <Building2 className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <p className="font-semibold text-white">Nigeria Direct Bank Transfer Account (NGN Only)</p>
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300">
+                  <span>
+                    Bank: <strong className="text-white">{bank.bankName}</strong>
+                  </span>
+                  <span>
+                    Account Number: <strong className="font-mono text-emerald-300">{bank.accountNumber}</strong>
+                  </span>
+                  <span>
+                    Account Name: <strong className="text-white">{bank.accountName}</strong>
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  Important: Screenshots alone never unlock Pro—access activates only after real credit confirmation on our bank statement.
+                </p>
               </div>
-              <p className="text-[11px] text-slate-400">
-                Important: Screenshots alone never unlock Pro—access activates only after real credit confirmation on our bank statement.
-              </p>
             </div>
-          </div>
 
-          <button
-            type="button"
-            onClick={handleCopyAccount}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Copy className="h-3.5 w-3.5" />
-            {copiedAcct ? 'Account Number Copied' : 'Copy Account Number'}
-          </button>
-        </div>
+            <button
+              type="button"
+              onClick={handleCopyAccount}
+              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              {copiedAcct ? 'Account Number Copied' : 'Copy Account Number'}
+            </button>
+          </div>
+        ) : (
+          <div className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-slate-950/60 px-4 py-2.5 text-xs text-slate-400">
+            <span>Paying from Nigeria via local bank transfer (NGN)?</span>
+            <button
+              type="button"
+              onClick={() => setShowNgnBankDetails(true)}
+              className="text-sky-400 hover:text-sky-300 font-medium underline cursor-pointer"
+            >
+              Show NGN Bank Details
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Prominent PWA Download / Install From Web Card */}

@@ -6,9 +6,10 @@ export type LegalDocType = 'terms' | 'privacy' | 'refund';
 interface LegalModalProps {
   doc: LegalDocType | null;
   onClose: () => void;
+  onOpenAccountPrivacy?: () => void;
 }
 
-export const LegalModal: React.FC<LegalModalProps> = ({ doc, onClose }) => {
+export const LegalModal: React.FC<LegalModalProps> = ({ doc, onClose, onOpenAccountPrivacy }) => {
   if (!doc) return null;
 
   const content: Record<LegalDocType, { title: string; sections: Array<{ heading: string; body: string }> }> = {
@@ -17,32 +18,32 @@ export const LegalModal: React.FC<LegalModalProps> = ({ doc, onClose }) => {
       sections: [
         {
           heading: '1. Independent Analytics Platform',
-          body: 'FPL Oracle is an independent sports analytics web application operated by FPL Oracle Analytics Ltd. It is not affiliated with, endorsed by, or sponsored by the Premier League or Official Fantasy Premier League.',
+          body: 'FPL Oracle is an independent sports analytics web application. It is not affiliated with, endorsed by, or sponsored by the Premier League or Official Fantasy Premier League.',
         },
         {
           heading: '2. Public Data & Account Safety',
           body: 'FPL Oracle only reads publicly accessible FPL Manager IDs and public league standings. We never ask for, store, or process your Premier League login password.',
         },
         {
-          heading: '3. Transparent Billing & 1-Click Cancellation',
-          body: 'Monthly Pass (₦1,000/month) can be cancelled with 1 click at any time from your Billing & Receipt panel with zero cancellation fees. Full Season Pass (₦6,500) is a single one-time payment valid through Gameweek 38 with no automatic renewal.',
+          heading: '3. Transparent Global Billing & 1-Click Cancellation',
+          body: 'Monthly Pass (₦1,000 / $4 / £3 per month) can be cancelled with 1 click at any time from your Billing & Receipt panel with zero cancellation fees. Full Season Pass (₦6,500 / $25 / £19) is a single one-time payment valid through Gameweek 38 with no automatic renewal.',
         },
       ],
     },
     privacy: {
-      title: 'Privacy Policy',
+      title: 'Privacy Policy & GDPR Controls',
       sections: [
         {
           heading: '1. Minimal Data Collection',
-          body: 'We collect only the email address you provide at checkout to deliver payment receipts and restore your Pro Pass. Your public FPL Manager ID and saved Transfer Sim drafts stay stored locally in your browser.',
+          body: 'We collect only your sign-in email, display name, and linked public FPL Manager ID to sync your account across devices and deliver payment receipts. Transfer Sim drafts and deadline reminder settings stay stored locally in your browser.',
         },
         {
           heading: '2. Payment Security',
-          body: 'All card, bank transfer, USSD, and wallet payments are processed exclusively through PCI-DSS Level 1 certified Paystack (or Stripe) hosted infrastructure. FPL Oracle never sees or stores raw card numbers or CVV codes.',
+          body: 'All card, wallet, and local bank payments are processed exclusively through PCI-DSS Level 1 certified payment processors. FPL Oracle never sees or stores raw card numbers or CVV codes.',
         },
         {
-          heading: '3. Contact & Deletion Requests',
-          body: 'To request deletion of your billing receipt record or ask privacy questions, email support@fploracle.app and we will respond within 24 hours.',
+          heading: '3. Self-Service Data Export & Account Deletion (UK/EU GDPR)',
+          body: 'You can export a copy of your account profile and preferences in JSON format or permanently delete your FPL Oracle account directly from the Account & Privacy panel at any time.',
         },
       ],
     },
@@ -51,11 +52,11 @@ export const LegalModal: React.FC<LegalModalProps> = ({ doc, onClose }) => {
       sections: [
         {
           heading: '1. Unconditional 7-Day Guarantee',
-          body: 'If FPL Oracle Pro does not save you time or improve your Gameweek planning within 7 days of purchase, email support@fploracle.app with your Paystack receipt reference (FPLO-...) for a full 100% refund.',
+          body: 'If FPL Oracle Pro does not save you time or improve your Gameweek planning within 7 days of purchase, email devbytehq247@gmail.com with your receipt reference (FPLO-...) for a full 100% refund.',
         },
         {
           heading: '2. Fast Processing',
-          body: 'Approved refunds are initiated directly through Paystack back to your original payment method within 1–3 business days, with zero hidden restocking or administrative fees.',
+          body: 'Approved refunds are returned to your original payment method within 1–5 business days, with zero hidden restocking or administrative fees.',
         },
       ],
     },
@@ -94,12 +95,26 @@ export const LegalModal: React.FC<LegalModalProps> = ({ doc, onClose }) => {
           ))}
           <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs text-slate-400">
             Support &amp; Billing Inquiries:{' '}
-            <a href="mailto:support@fploracle.app" className="text-sky-400 hover:underline">
-              support@fploracle.app
+            <a href="mailto:devbytehq247@gmail.com" className="text-sky-400 hover:underline">
+              devbytehq247@gmail.com
             </a>
           </div>
         </div>
-        <div className="flex justify-end border-t border-slate-800 px-5 py-3">
+        <div className="flex items-center justify-between gap-2 border-t border-slate-800 px-5 py-3">
+          {doc === 'privacy' && onOpenAccountPrivacy ? (
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenAccountPrivacy();
+              }}
+              className="rounded-lg border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-3.5 py-2 text-xs font-semibold text-sky-300 cursor-pointer"
+            >
+              Export Data / Delete Account
+            </button>
+          ) : (
+            <span />
+          )}
           <button
             type="button"
             onClick={onClose}

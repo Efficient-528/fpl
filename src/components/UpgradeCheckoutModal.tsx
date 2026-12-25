@@ -8,6 +8,7 @@ import {
   Copy,
   CreditCard,
   ExternalLink,
+  Gift,
   Hash,
   Loader2,
   Lock,
@@ -16,7 +17,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Smartphone,
-  Star,
   Upload,
   X,
 } from 'lucide-react';
@@ -27,12 +27,14 @@ import {
   subscribeUserTransferClaims,
 } from '../services/firestoreService.ts';
 import type {
+  BillingCurrency,
   DirectTransferClaim,
   PaymentConfigResponse,
   PaymentReceipt,
   PlanId,
 } from '../types/fpl.ts';
 import type { LegalDocType } from './LegalModal.tsx';
+import { detectDefaultCurrency, savePreferredCurrency } from '../utils/locale.ts';
 import stadiumBannerImg from '../assets/images/stadium_analytics_banner_1797342946274.jpg';
 
 declare global {
@@ -57,6 +59,14 @@ interface UpgradeCheckoutModalProps {
   existingReceipt: PaymentReceipt | null;
   defaultEmail?: string;
   defaultName?: string;
+  canStartFreeTrial?: boolean;
+  isTrialActive?: boolean;
+  isTrialExpired?: boolean;
+  trialEndGw?: number | null;
+  trialGwsRemaining?: number;
+  nextGw?: number;
+  startingTrial?: boolean;
+  onStartFreeTrial?: () => void;
   onClose: () => void;
   onUnlocked: (receipt: PaymentReceipt) => void;
   onCancelSubscription: () => void;
@@ -73,26 +83,34 @@ interface InitSession {
   authorizationUrl?: string;
   planName: string;
   amountNgn: number;
+  displayAmount?: number;
+  currency?: BillingCurrency;
   billingTerms: string;
   merchantName: string;
 }
 
-interface PendingTransferState {
-  claimId: string;
-  claimToken: string;
-  status: 'pending_verification' | 'confirmed' | 'rejected';
-  submittedAt: string;
-  decisionNote?: string;
+const CURRENCY_PRICING: Record<
+  BillingCurrency,
+  { symbol: string; label: string; region: string; monthly: number; season: number }
+> = {
+  NGN: { symbol: '₦', label: 'NGN (₦)', region: 'Nigeria', monthly: 1000, season: 6500 },
+  USD: { symbol: '$', label: 'USD ($)', region: 'Global / US', monthly: 4, season: 25 },
+  GBP: { symbol: '£', label: 'GBP (£)', region: 'UK', monthly: 3, season: 19 },
+};
+
+function formatCurrencyPrice(currency: BillingCurrency, amount: number): string {
+  const sym = CURRENCY_PRICING[currency]?.symbol ?? '₦';
+  return `${sym}${amount.toLocaleString()}`;
 }
 
 const COMPARISON_ROWS: Array<{ feature: string; free: string; pro: string }> = [
-  { feature: 'FPL Team ID Lookup & Squad Pitch', free: 'Unlimited', pro: 'Unlimited' },
-  { feature: 'Live BPS & Auto-Sub Engine', free: 'Included', pro: 'Included' },
-  { feature: 'Scout, Team News & Set-Piece Badges', free: 'Included', pro: 'Included' },
-  { feature: 'FPL Copilot AI Analyst Prompts', free: '1 prompt / GW', pro: 'Unlimited' },
-  { feature: 'AI Transfer Planner & Multi-GW Solver', free: 'Top 1 preview', pro: 'Full 5-GW solver' },
-  { feature: 'Captaincy Predictor & Haul Odds', free: 'Top 2 picks', pro: 'All 5 + EO splits' },
-  { feature: 'Fixture Difficulty Heatmap', free: 'Top 5 clubs', pro: 'All 20 clubs' },
+  { feature: 'FPL Team ID Lookup, Pitch & Scoring Guide', free: 'Unlimited', pro: 'Unlimited' },
+  { feature: 'Live BPS, Auto-Subs & Deadline Alerts', free: 'Included', pro: 'Included' },
+  { feature: 'Price Rise & Fall Tonight Alert Radar', free: 'Top 1 preview', pro: 'Full squad + targets' },
+  { feature: 'Mini-League Catch & Defend Playbook', free: 'Rank gap only', pro: 'Full Attack & Block plan' },
+  { feature: '1-Click Wildcard & Free Hit Draft Builder', free: 'Manual draft', pro: 'Auto-optimal 15-man XI' },
+  { feature: 'Pre-Deadline Bench Order & -4 Hit Payback', free: 'Preview', pro: '1-Click apply + 5-GW curve' },
+  { feature: 'AI Multi-Transfer Solver & FPL Copilot', free: '1 prompt / GW', pro: 'Unlimited + 5-GW solver' },
 ];
 
 const NIGERIAN_BANKS = [
@@ -120,6 +138,14 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
   existingReceipt,
   defaultEmail = '',
   defaultName = '',
+  canStartFreeTrial = false,
+  isTrialActive = false,
+  isTrialExpired = false,
+  trialEndGw = null,
+  trialGwsRemaining = 0,
+  nextGw = 1,
+  startingTrial = false,
+  onStartFreeTrial,
   onClose,
   onUnlocked,
   onCancelSubscription,
@@ -128,7 +154,10 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
   const [step, setStep] = useState<
     'pricing' | 'checkout' | 'paystack_popup' | 'direct_transfer' | 'transfer_pending' | 'receipt'
   >(existingReceipt ? 'receipt' : 'pricing');
-  const [selectedPlan, setSelectedPlan] = useState<PlanId>('monthly');
+  const [selectedPlan, setSelectedPlan] = useState<PlanId>('season');
+  const [currency, setCurrency] = useState<BillingCurrency>(() =>
+    existingReceipt?.currency ?? detectDefaultCurrency()
+  );
   const [email, setEmail] = useState(existingReceipt?.email ?? defaultEmail);
   const [channel, setChannel] = useState<PaymentChannel>('Card');
   const [session, setSession] = useState<InitSession | null>(null);
@@ -204,6 +233,12 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
   }, [open, existingReceipt, defaultEmail, defaultName]);
 
   useEffect(() => {
+    if (currency !== 'NGN' && (channel === 'Bank Transfer' || channel === 'USSD')) {
+      setChannel('Card');
+    }
+  }, [currency, channel]);
+
+  useEffect(() => {
     if (open && step === 'checkout' && paymentConfig && !paymentConfig.liveConfigured) {
       setStep('direct_transfer');
     }
@@ -211,18 +246,22 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
 
   if (!open) return null;
 
-  const planAmount = selectedPlan === 'monthly' ? 1000 : 6500;
+  const activeCurrencySpec = CURRENCY_PRICING[currency];
+  const planAmountNgn = selectedPlan === 'monthly' ? 1000 : 6500;
+  const planDisplayAmount =
+    selectedPlan === 'monthly' ? activeCurrencySpec.monthly : activeCurrencySpec.season;
+  const formattedPlanPrice = formatCurrencyPrice(currency, planDisplayAmount);
   const planTitle =
     selectedPlan === 'monthly' ? 'Monthly Pass' : 'Full Season Pass (One-Time)';
   const planTerms =
     selectedPlan === 'monthly'
-      ? '₦1,000 billed monthly · Cancel anytime with 1 click'
-      : '₦6,500 one-time payment · Valid through GW 38 · Zero recurring charges';
+      ? `${formattedPlanPrice} billed monthly · Cancel anytime with 1 click`
+      : `${formattedPlanPrice} one-time payment · Valid through GW 38 · Zero recurring charges`;
 
   const corporateBank = paymentConfig?.corporateBank ?? {
-    bankName: 'Moniepoint MFB',
-    accountNumber: '8029145620',
-    accountName: 'FPL Oracle Analytics Ltd',
+    bankName: 'OPAY',
+    accountNumber: '9133506422',
+    accountName: 'Abdullah Ademola Muideen Salaudeen',
   };
 
   const copyText = (key: string, value: string) => {
@@ -290,6 +329,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
           planId: selectedPlan,
           email: trimmedEmail,
           channel,
+          currency,
         }),
       });
       const data = (await res.json()) as InitSession & { error?: string };
@@ -482,6 +522,65 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 </div>
               </div>
 
+              {/* 4-GW Free Trial Card for Eligible New Users */}
+              {canStartFreeTrial && onStartFreeTrial && (
+                <div className="rounded-xl border border-emerald-400/45 bg-gradient-to-r from-emerald-500/15 via-slate-900/95 to-sky-500/12 p-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-emerald-400/40 bg-emerald-500/20 text-emerald-300">
+                        <Gift className="h-4.5 w-4.5" />
+                      </div>
+                      <div>
+                        <p className="font-display text-sm font-bold text-white">
+                          Start Your 4-Gameweek Free Trial — ₦0 / $0
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-300">
+                          Full Pro access from <span className="font-mono text-emerald-300">GW {nextGw}</span> through{' '}
+                          <span className="font-mono text-emerald-300">GW {Math.min(38, nextGw + 3)}</span>. No card required — Pro automatically cancels after 4 GWs.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={startingTrial}
+                      onClick={onStartFreeTrial}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-emerald-400 to-sky-400 hover:brightness-110 px-4 py-2.5 text-xs font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition-all disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {startingTrial ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Activating...
+                        </>
+                      ) : (
+                        <>
+                          <Gift className="h-3.5 w-3.5" />
+                          Start 4-GW Free Trial
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {isTrialActive && trialEndGw !== null && (
+                <div className="flex items-center gap-2.5 rounded-xl border border-sky-400/35 bg-sky-500/10 px-4 py-3 text-xs text-sky-200">
+                  <Clock className="h-4 w-4 text-sky-400 shrink-0" />
+                  <span>
+                    Your 4-GW Free Trial is active through <strong className="font-mono text-white">GW {trialEndGw}</strong> ({trialGwsRemaining}{' '}
+                    {trialGwsRemaining === 1 ? 'GW' : 'GWs'} remaining). Pro automatically cancels after GW {trialEndGw} unless you upgrade below.
+                  </span>
+                </div>
+              )}
+
+              {isTrialExpired && trialEndGw !== null && (
+                <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-200">
+                  <Lock className="h-4 w-4 text-amber-400 shrink-0" />
+                  <span>
+                    Your 4-GW Free Trial ended after <strong className="font-mono text-white">GW {trialEndGw}</strong> and Pro was automatically cancelled. Choose a pass below to restore Pro access.
+                  </span>
+                </div>
+              )}
+
               {/* 3-Step Transparent Payment Process (Zero-Scam Clarity) */}
               {paymentConfig?.liveConfigured ? (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
@@ -509,7 +608,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                   <div className="rounded-lg border border-slate-800 bg-[#11192C] p-3">
                     <p className="font-semibold text-white">01. Transfer to {corporateBank.bankName}</p>
                     <p className="mt-1 text-slate-400">
-                      Send ₦{planAmount.toLocaleString()} to {corporateBank.accountName} ({corporateBank.accountNumber}).
+                      Send ₦{planAmountNgn.toLocaleString()} to {corporateBank.accountName} ({corporateBank.accountNumber}).
                     </p>
                   </div>
                   <div className="rounded-lg border border-slate-800 bg-[#11192C] p-3">
@@ -527,7 +626,60 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 </div>
               )}
 
+              {/* Currency Switcher (Local NGN + International USD / GBP) */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="text-xs text-slate-400">
+                  Choose your billing currency ({currency === 'NGN' ? 'Nigeria local pricing' : `International ${activeCurrencySpec.region} card checkout`})
+                </div>
+                <div className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-950 p-1 self-start">
+                  {(['NGN', 'USD', 'GBP'] as const).map((code) => (
+                    <button
+                      key={code}
+                      type="button"
+                      onClick={() => {
+                        setCurrency(code);
+                        savePreferredCurrency(code);
+                        if (code !== 'NGN' && (channel === 'Bank Transfer' || channel === 'USSD')) {
+                          setChannel('Card');
+                        }
+                      }}
+                      className={`rounded-md px-3 py-1 text-xs font-mono font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                        currency === code
+                          ? 'bg-emerald-500 text-slate-950'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {CURRENCY_PRICING[code].label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setSelectedPlan('season')}
+                  className={`rounded-xl border p-4 text-left transition-colors cursor-pointer ${
+                    selectedPlan === 'season'
+                      ? 'border-emerald-400 bg-emerald-500/10'
+                      : 'border-slate-800 bg-[#11192C] hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-display text-sm font-bold text-white">Full Season Pass</span>
+                    <span className="font-mono text-xs font-semibold text-emerald-400">Best Value · Save 35%</span>
+                  </div>
+                  <div className="mt-2 flex items-baseline gap-1 font-mono tabular-nums">
+                    <span className="text-2xl font-bold text-white">
+                      {formatCurrencyPrice(currency, activeCurrencySpec.season)}
+                    </span>
+                    <span className="text-xs text-slate-400">one-time through GW 38</span>
+                  </div>
+                  <p className="mt-2 text-xs text-slate-300">
+                    Pay once for the entire Premier League season. Zero renewals or break-month charges.
+                  </p>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setSelectedPlan('monthly')}
@@ -542,33 +694,13 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                     <span className="font-mono text-xs text-slate-400">Flexible</span>
                   </div>
                   <div className="mt-2 flex items-baseline gap-1 font-mono tabular-nums">
-                    <span className="text-2xl font-bold text-white">₦1,000</span>
+                    <span className="text-2xl font-bold text-white">
+                      {formatCurrencyPrice(currency, activeCurrencySpec.monthly)}
+                    </span>
                     <span className="text-xs text-slate-400">/ month</span>
                   </div>
                   <p className="mt-2 text-xs text-slate-300">
                     Cancel anytime with 1 click directly inside the app. Zero hidden fees.
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedPlan('season')}
-                  className={`rounded-xl border p-4 text-left transition-colors cursor-pointer ${
-                    selectedPlan === 'season'
-                      ? 'border-emerald-400 bg-emerald-500/10'
-                      : 'border-slate-800 bg-[#11192C] hover:border-slate-700'
-                  }`}
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="font-display text-sm font-bold text-white">Full Season Pass</span>
-                    <span className="font-mono text-xs font-semibold text-emerald-400">Save 35%</span>
-                  </div>
-                  <div className="mt-2 flex items-baseline gap-1 font-mono tabular-nums">
-                    <span className="text-2xl font-bold text-white">₦6,500</span>
-                    <span className="text-xs text-slate-400">one-time</span>
-                  </div>
-                  <p className="mt-2 text-xs text-slate-300">
-                    Single payment valid through Gameweek 38. No recurring charges ever.
                   </p>
                 </button>
               </div>
@@ -597,31 +729,23 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="rounded-xl border border-slate-800 bg-[#11192C] p-4">
-                  <div className="flex items-center gap-0.5 text-amber-400">
-                    {[1, 2, 3, 4, 5].map((n) => (
-                      <Star key={n} className="h-3.5 w-3.5 fill-amber-400" />
-                    ))}
+                <div className="oracle-panel rounded-xl border border-slate-800/90 p-4">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
+                    <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0" />
+                    Official Public FPL Data · Zero Password Risk
                   </div>
-                  <p className="mt-2 text-xs text-slate-200 leading-relaxed">
-                    &ldquo;The BGW/DGW matrix and Live EO threat gauge helped me hold my Free Hit and jump from 140k to 19k overall rank by GW 32.&rdquo;
-                  </p>
-                  <p className="mt-2 text-[11px] text-slate-400">
-                    <strong className="text-slate-200">Segun Adeola</strong> · Top 20k Manager, Lagos FPL League
+                  <p className="mt-2 text-xs text-slate-300 leading-relaxed">
+                    FPL Oracle syncs live Premier League fixtures, BPS, and mini-league ownership using only your public Manager ID—we never ask for your FPL login password.
                   </p>
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-[#11192C] p-4">
-                  <div className="flex items-center gap-0.5 text-amber-400">
-                    {[1, 2, 3, 4, 5].map((n) => (
-                      <Star key={n} className="h-3.5 w-3.5 fill-amber-400" />
-                    ))}
+                <div className="oracle-panel rounded-xl border border-slate-800/90 p-4">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-sky-300">
+                    <CheckCircle2 className="h-4 w-4 text-sky-400 shrink-0" />
+                    7-Day Unconditional Money-Back Guarantee
                   </div>
-                  <p className="mt-2 text-xs text-slate-200 leading-relaxed">
-                    &ldquo;Paid ₦1,000 via Paystack transfer from OPay, got my receipt reference in 20 seconds, and Pro unlocked immediately.&rdquo;
-                  </p>
-                  <p className="mt-2 text-[11px] text-slate-400">
-                    <strong className="text-slate-200">Chidinma Okafor</strong> · Abuja Mini-League Winner (2,418 pts)
+                  <p className="mt-2 text-xs text-slate-300 leading-relaxed">
+                    If Pro does not save you time or sharpen your weekly transfers and captaincy calls within 7 days, email us your reference for a full 100% refund.
                   </p>
                 </div>
               </div>
@@ -658,7 +782,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 <div className="space-y-0.5">
                   <div className="text-xs text-slate-400">
                     Selected: <strong className="text-white">{planTitle}</strong> ·{' '}
-                    <span className="font-mono text-emerald-300">₦{planAmount.toLocaleString()}</span>
+                    <span className="font-mono text-emerald-300">{formattedPlanPrice} ({currency})</span>
                   </div>
                   <button
                     type="button"
@@ -694,13 +818,13 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 <div className="flex items-center justify-between text-xs text-slate-400">
                   <span>Verified Merchant</span>
                   <span className="font-semibold text-slate-200">
-                    {paymentConfig?.merchantName ?? 'FPL Oracle Analytics Ltd'}
+                    {paymentConfig?.merchantName ?? 'FPL Oracle'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-slate-300">{planTitle}</span>
                   <span className="font-mono text-lg font-bold text-white tabular-nums">
-                    ₦{planAmount.toLocaleString()}
+                    {formattedPlanPrice} <span className="text-xs text-slate-400">{currency}</span>
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 border-t border-slate-800 pt-2">
@@ -732,45 +856,61 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 <div className="grid grid-cols-2 gap-2.5">
                   {(
                     [
-                      { id: 'Card', label: 'Card', sub: 'Visa · Mastercard · Verve', icon: CreditCard },
+                      {
+                        id: 'Card',
+                        label: 'Card',
+                        sub: currency === 'NGN' ? 'Visa · Mastercard · Verve' : 'Visa · Mastercard · Amex',
+                        icon: CreditCard,
+                        ngnOnly: false,
+                      },
                       {
                         id: 'Bank Transfer',
                         label: 'Paystack Transfer',
                         sub: 'OPay · GTB · Kuda · Access',
                         icon: Building2,
+                        ngnOnly: true,
                       },
-                      { id: 'USSD', label: 'Bank USSD', sub: '*737# · *901# · *919#', icon: Hash },
+                      {
+                        id: 'USSD',
+                        label: 'Bank USSD',
+                        sub: '*737# · *901# · *919#',
+                        icon: Hash,
+                        ngnOnly: true,
+                      },
                       {
                         id: 'Apple / Google Pay',
                         label: 'Apple / Google Pay',
                         sub: 'Express wallet',
                         icon: Smartphone,
+                        ngnOnly: false,
                       },
                     ] as const
-                  ).map((item) => {
-                    const Icon = item.icon;
-                    const active = channel === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => setChannel(item.id)}
-                        className={`flex items-start gap-2.5 rounded-lg border p-3 text-left transition-colors cursor-pointer ${
-                          active
-                            ? 'border-emerald-400 bg-emerald-500/10'
-                            : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                        }`}
-                      >
-                        <Icon
-                          className={`mt-0.5 h-4 w-4 shrink-0 ${active ? 'text-emerald-400' : 'text-slate-400'}`}
-                        />
-                        <div>
-                          <div className="text-xs font-semibold text-white">{item.label}</div>
-                          <div className="text-[11px] text-slate-400">{item.sub}</div>
-                        </div>
-                      </button>
-                    );
-                  })}
+                  )
+                    .filter((item) => currency === 'NGN' || !item.ngnOnly)
+                    .map((item) => {
+                      const Icon = item.icon;
+                      const active = channel === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setChannel(item.id)}
+                          className={`flex items-start gap-2.5 rounded-lg border p-3 text-left transition-colors cursor-pointer ${
+                            active
+                              ? 'border-emerald-400 bg-emerald-500/10'
+                              : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
+                          }`}
+                        >
+                          <Icon
+                            className={`mt-0.5 h-4 w-4 shrink-0 ${active ? 'text-emerald-400' : 'text-slate-400'}`}
+                          />
+                          <div>
+                            <div className="text-xs font-semibold text-white">{item.label}</div>
+                            <div className="text-[11px] text-slate-400">{item.sub}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
 
@@ -797,7 +937,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                     {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Lock className="h-4 w-4" />}
                     {submitting
                       ? 'Initializing Paystack...'
-                      : `Pay ₦${planAmount.toLocaleString()} & Unlock Pro`}
+                      : `Pay ${formattedPlanPrice} & Unlock Pro`}
                   </button>
                 </div>
 
@@ -805,22 +945,24 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                   Instant access upon payment · Secured by 256-bit SSL encryption · 7-day money-back guarantee
                 </p>
 
-                {/* Fallback Option for Direct Corporate Bank Transfer */}
-                <div className="border-t border-slate-800 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                  <span className="text-slate-400">
-                    Prefer transferring directly to our corporate bank account?
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setErrorMsg(null);
-                      setStep('direct_transfer');
-                    }}
-                    className="text-sky-400 hover:text-sky-300 font-medium underline text-left sm:text-right cursor-pointer"
-                  >
-                    Use Direct Bank Transfer &amp; Receipt Form
-                  </button>
-                </div>
+                {/* Fallback Option for Direct Corporate Bank Transfer (NGN) */}
+                {currency === 'NGN' && (
+                  <div className="border-t border-slate-800 pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <span className="text-slate-400">
+                      Prefer transferring directly to our Nigerian bank account?
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorMsg(null);
+                        setStep('direct_transfer');
+                      }}
+                      className="text-sky-400 hover:text-sky-300 font-medium underline text-left sm:text-right cursor-pointer"
+                    >
+                      Use Direct Bank Transfer &amp; Receipt Form
+                    </button>
+                  </div>
+                )}
               </div>
             </form>
           )}
@@ -834,7 +976,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                     Official Corporate Bank Account
                   </span>
                   <span className="font-mono text-xs font-bold text-emerald-400 tabular-nums">
-                    Amount: ₦{planAmount.toLocaleString()}
+                    Amount: ₦{planAmountNgn.toLocaleString()} (NGN)
                   </span>
                 </div>
 
@@ -881,7 +1023,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                     required
                     value={trfFullName}
                     onChange={(e) => setTrfFullName(e.target.value)}
-                    placeholder="e.g. Tunde Adebayo"
+                    placeholder="Your full name"
                     className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                   />
                 </div>
@@ -938,7 +1080,7 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                   required
                   value={trfSenderName}
                   onChange={(e) => setTrfSenderName(e.target.value)}
-                  placeholder="e.g. ADEOLA SEGUN MICHAEL"
+                  placeholder="Account holder full name"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
                 />
               </div>
@@ -1065,7 +1207,8 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 <div className="text-right">
                   <div className="text-xs font-semibold text-white">{session.merchantName}</div>
                   <div className="font-mono text-base font-bold text-emerald-400 tabular-nums">
-                    NGN {session.amountNgn.toLocaleString()}.00
+                    {session.currency ?? 'NGN'}{' '}
+                    {(session.displayAmount ?? session.amountNgn).toLocaleString()}
                   </div>
                 </div>
               </div>
@@ -1213,7 +1356,11 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
                 <div className="flex justify-between">
                   <span className="text-slate-400">Amount Paid</span>
                   <span className="font-mono font-bold text-white tabular-nums">
-                    ₦{receipt.amountNgn.toLocaleString()} ({receipt.currency})
+                    {formatCurrencyPrice(
+                      receipt.currency ?? 'NGN',
+                      receipt.displayAmount ?? receipt.amountNgn
+                    )}{' '}
+                    ({receipt.currency ?? 'NGN'})
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -1300,8 +1447,8 @@ export const UpgradeCheckoutModal: React.FC<UpgradeCheckoutModalProps> = ({
               >
                 7-Day Refund Policy
               </button>
-              <a href="mailto:support@fploracle.app" className="hover:text-slate-300">
-                support@fploracle.app
+              <a href="mailto:devbytehq247@gmail.com" className="hover:text-slate-300">
+                devbytehq247@gmail.com
               </a>
             </div>
             <span>Independent analytics tool. Not affiliated with the Premier League.</span>

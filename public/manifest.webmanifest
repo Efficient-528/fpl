@@ -2,7 +2,7 @@
   "id": "/",
   "name": "FPL Oracle — Live FPL Analytics",
   "short_name": "FPL Oracle",
-  "description": "Real-time Fantasy Premier League analytics dashboard with Live BPS, Auto-Subs, xPts projections, BGW/DGW chip strategy, and FPL Copilot.",
+  "description": "Real-time Fantasy Premier League analytics dashboard with Live BPS, Auto-Subs, price-change alerts, 1-click Wildcard drafts, Rival Spy, and Catch & Defend mini-league playbooks.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -10,6 +10,15 @@
   "theme_color": "#0B1120",
   "background_color": "#0B1120",
   "categories": ["sports", "utilities", "productivity"],
+  "screenshots": [
+    {
+      "src": "/og-banner.jpg",
+      "sizes": "1280x720",
+      "type": "image/jpeg",
+      "form_factor": "wide",
+      "label": "FPL Oracle Live Analytics Dashboard"
+    }
+  ],
   "icons": [
     {
       "src": "/pwa-192x192.png",

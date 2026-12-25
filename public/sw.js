@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fpl-oracle-v3';
+const CACHE_NAME = 'fpl-oracle-v35';
 const APP_SHELL = ['/manifest.webmanifest', '/icon.svg', '/pwa-192x192.png', '/pwa-512x512.png'];
 
 self.addEventListener('install', (event) => {

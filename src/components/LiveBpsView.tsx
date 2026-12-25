@@ -181,12 +181,12 @@ export const LiveBpsView: React.FC<LiveBpsViewProps> = ({
                     </div>
                     <p className="text-[11px] text-rose-300">
                       {!threat.ownedByUser ? 'Unowned by you' : 'Owned, not captained'} · Net{' '}
-                      <span className="font-mono tabular-nums">{threat.netExposure.toFixed(1)}%</span>
+                      <span className="font-mono tabular-nums">{Math.round(threat.netExposure)}%</span>
                     </p>
                   </div>
                   <div className="text-right">
                     <span className="inline-block rounded border border-rose-500/40 bg-rose-500/20 px-2 py-0.5 font-mono text-xs font-bold text-rose-200 tabular-nums">
-                      {threat.leagueEO.toFixed(1)}% EO
+                      {Math.round(threat.leagueEO)}% EO
                     </span>
                     <p className="mt-0.5 font-mono text-[11px] text-slate-300 tabular-nums">
                       {p.livePoints + p.provisionalBonus} live pts
@@ -312,10 +312,10 @@ export const LiveBpsView: React.FC<LiveBpsViewProps> = ({
                               : 'text-slate-300'
                           }
                         >
-                          {eo.leagueEO.toFixed(1)}%
+                          {Math.round(eo.leagueEO)}%
                         </span>
                       ) : (
-                        <span className="text-slate-500">0.0%</span>
+                        <span className="text-slate-500">0%</span>
                       )}
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono font-bold tabular-nums">

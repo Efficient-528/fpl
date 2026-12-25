@@ -119,6 +119,7 @@ export interface ManagerProfile {
   id: number;
   managerName: string;
   teamName: string;
+  regionName?: string;
   overallRank: number;
   lastOverallRank: number;
   overallPoints: number;
@@ -204,13 +205,15 @@ export interface BgwDgwMatrixResult {
 }
 
 export type PlanId = 'monthly' | 'season';
+export type BillingCurrency = 'NGN' | 'USD' | 'GBP';
 
 export interface PaymentReceipt {
   reference: string;
   planId: PlanId;
   planName: string;
   amountNgn: number;
-  currency: 'NGN';
+  displayAmount?: number;
+  currency: BillingCurrency;
   email: string;
   channel: 'Card' | 'Bank Transfer' | 'USSD' | 'Apple / Google Pay' | 'Direct Bank Transfer';
   merchantName: string;
@@ -230,6 +233,7 @@ export interface PaymentConfigResponse {
   supportEmail: string;
   hasWhatsappAccess: boolean;
   hasBookingAccess: boolean;
+  supportedCurrencies?: BillingCurrency[];
   corporateBank: {
     bankName: string;
     accountNumber: string;
@@ -277,6 +281,10 @@ export interface AuthUser {
   fplManagerName: string | null;
   isPro: boolean;
   proPlanName: string | null;
+  trialUsed: boolean;
+  trialStartGw: number | null;
+  trialEndGw: number | null;
+  trialActivatedAt: string | null;
   createdAt: string;
 }
 
@@ -310,6 +318,24 @@ export interface AdminRevenueSummary {
   pendingTransfersNgn: number;
   pendingTransfersCount: number;
   transactions: AdminRevenueTransaction[];
+}
+
+export interface SavedSlotOverride {
+  slotPosition: number;
+  originalPlayerId: number;
+  replacementPlayerId: number | null;
+  requiredElementType: 1 | 2 | 3 | 4;
+  positionLabel: Position;
+}
+
+export interface SavedProjectedSquad {
+  draftId: string;
+  userId: string;
+  fplManagerId: number;
+  gameweek: number;
+  picks: SquadPick[];
+  slotOverrides: SavedSlotOverride[];
+  updatedAt: string;
 }
 
 export type TabId =

@@ -30,7 +30,11 @@ export const TeamNewsBadge: React.FC<TeamNewsBadgeProps> = ({ player, compact = 
         title={newsText}
         aria-label={newsText}
       >
-        <span className="h-2 w-2 rounded-full bg-emerald-400/90 ring-2 ring-emerald-500/20" />
+        <span
+          className={`rounded-full bg-emerald-400/90 ring-2 ring-emerald-500/20 ${
+            compact ? 'h-1.5 w-1.5 sm:h-2 sm:w-2' : 'h-2 w-2'
+          }`}
+        />
         <span className="pointer-events-none absolute bottom-full left-1/2 z-40 mb-1.5 hidden w-44 -translate-x-1/2 rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-[11px] font-normal text-slate-200 shadow-xl group-hover:block">
           {newsText}
         </span>
@@ -48,7 +52,9 @@ export const TeamNewsBadge: React.FC<TeamNewsBadgeProps> = ({ player, compact = 
       >
         <span
           className={`inline-flex items-center justify-center rounded border border-amber-500/40 bg-amber-500/20 font-mono font-semibold text-amber-300 ${
-            compact ? 'px-1 py-0 text-[10px] leading-4' : 'px-1.5 py-0.5 text-[10px] leading-none'
+            compact
+              ? 'px-0.5 sm:px-1 py-0 text-[8px] sm:text-[10px] leading-3 sm:leading-4'
+              : 'px-1.5 py-0.5 text-[10px] leading-none'
           }`}
         >
           {pct}%
@@ -71,7 +77,9 @@ export const TeamNewsBadge: React.FC<TeamNewsBadgeProps> = ({ player, compact = 
     >
       <span
         className={`inline-flex items-center justify-center rounded border border-rose-500/50 bg-rose-500/25 font-mono font-bold text-rose-300 ${
-          compact ? 'h-4 w-4 text-[10px]' : 'h-4.5 w-4.5 text-[11px]'
+          compact
+            ? 'h-3.5 w-3.5 sm:h-4 sm:w-4 text-[9px] sm:text-[10px]'
+            : 'h-4.5 w-4.5 text-[11px]'
         }`}
       >
         !
@@ -141,6 +149,7 @@ interface FdrBadgeProps {
   difficulty: 1 | 2 | 3 | 4 | 5;
   isBlank?: boolean;
   showDifficultyNumber?: boolean;
+  compact?: boolean;
 }
 
 export const FdrBadge: React.FC<FdrBadgeProps> = ({
@@ -149,10 +158,15 @@ export const FdrBadge: React.FC<FdrBadgeProps> = ({
   difficulty,
   isBlank = false,
   showDifficultyNumber = false,
+  compact = false,
 }) => {
   if (isBlank) {
     return (
-      <span className="inline-flex items-center justify-center rounded border border-rose-500/40 bg-rose-950/60 px-2 py-0.5 font-mono text-xs font-semibold text-rose-300 whitespace-nowrap">
+      <span
+        className={`inline-flex items-center justify-center rounded border border-rose-500/40 bg-rose-950/60 font-mono font-semibold text-rose-300 whitespace-nowrap ${
+          compact ? 'px-1 py-0.5 text-[9px] sm:px-2 sm:text-xs' : 'px-2 py-0.5 text-xs'
+        }`}
+      >
         BGW
       </span>
     );
@@ -170,11 +184,17 @@ export const FdrBadge: React.FC<FdrBadgeProps> = ({
   const venue = isHome ? '(H)' : '(A)';
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-semibold whitespace-nowrap tabular-nums ${colorClass}`}
+      className={`inline-flex items-center justify-center rounded font-semibold whitespace-nowrap tabular-nums ${
+        compact
+          ? 'gap-0.5 px-1 py-[1px] text-[9px] leading-tight sm:gap-1 sm:px-2 sm:py-0.5 sm:text-xs'
+          : 'gap-1 px-2 py-0.5 text-xs'
+      } ${colorClass}`}
       title={`Fixture Difficulty Rating ${difficulty}`}
     >
       <span>{opponentShort}</span>
-      <span className="opacity-80 text-[11px]">{venue}</span>
+      <span className={compact ? 'opacity-80 text-[8px] sm:text-[11px]' : 'opacity-80 text-[11px]'}>
+        {venue}
+      </span>
       {showDifficultyNumber && <span className="font-mono text-[10px] opacity-75">·{difficulty}</span>}
     </span>
   );

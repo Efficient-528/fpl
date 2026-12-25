@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http2 from 'node:http2';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -12,7 +13,7 @@ import {
   FALLBACK_TEAMS,
   buildFallbackManagerProfile,
 } from './src/data/fallbackFplData.ts';
-import { deriveSeasonLabel } from './src/utils/fplEngine.ts';
+import { computeFreeTransfersFromHistory, deriveSeasonLabel } from './src/utils/fplEngine.ts';
 import type {
   BootstrapPayload,
   FPLEvent,
@@ -34,6 +35,58 @@ const PORT = Number(process.env.PORT) || 3000;
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '4mb' }));
 
+// Global defensive HTTP headers (iframe-safe — avoids X-Frame-Options: DENY)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+
+// Bounded sliding-window IP rate limiter to protect FPL & Gemini quotas under global deadline spikes
+function createRateLimiter(opts: { windowMs: number; max: number; label: string }) {
+  const hits = new Map<string, { count: number; resetAt: number }>();
+  const MAX_TRACKED_IPS = 5000;
+
+  return (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const now = Date.now();
+    const ip = (req.ip || req.socket.remoteAddress || 'unknown').slice(0, 80);
+    const existing = hits.get(ip);
+
+    if (!existing || now >= existing.resetAt) {
+      if (hits.size >= MAX_TRACKED_IPS) {
+        const oldestKey = hits.keys().next().value;
+        if (oldestKey !== undefined) hits.delete(oldestKey);
+      }
+      hits.set(ip, { count: 1, resetAt: now + opts.windowMs });
+      res.setHeader('X-RateLimit-Limit', String(opts.max));
+      res.setHeader('X-RateLimit-Remaining', String(opts.max - 1));
+      next();
+      return;
+    }
+
+    if (existing.count >= opts.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAt - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      res.setHeader('X-RateLimit-Limit', String(opts.max));
+      res.setHeader('X-RateLimit-Remaining', '0');
+      res.status(429).json({
+        error: `Too many ${opts.label} requests. Please wait ${retryAfterSec}s and try again.`,
+      });
+      return;
+    }
+
+    existing.count += 1;
+    res.setHeader('X-RateLimit-Limit', String(opts.max));
+    res.setHeader('X-RateLimit-Remaining', String(Math.max(0, opts.max - existing.count)));
+    next();
+  };
+}
+
+app.use('/api/fpl', createRateLimiter({ windowMs: 60_000, max: 120, label: 'FPL data' }));
+app.use('/api/copilot', createRateLimiter({ windowMs: 60_000, max: 25, label: 'AI Copilot' }));
+app.use('/api/payments', createRateLimiter({ windowMs: 60_000, max: 35, label: 'checkout' }));
+
 // Ephemeral HMAC signing key for Paystack sandbox receipts (never exposed to browser)
 const SANDBOX_SIGNING_SECRET =
   process.env.PAYSTACK_SECRET_KEY || crypto.randomBytes(32).toString('hex');
@@ -54,8 +107,33 @@ const pendingSandboxOrders = new Map<string, PendingOrder>();
 // Allowed official FPL API host (prevents SSRF)
 const FPL_API_BASE = 'https://fantasy.premierleague.com/api';
 
-// Short-lived cache for bootstrap-static & fixtures (5 minutes)
-let bootstrapCache: { data: BootstrapPayload; expiresAt: number } | null = null;
+// Short-lived bounded caches to prevent Fastly/FPL WAF rate-limiting on Cloud Run
+let bootstrapCache: { data: BootstrapPayload; expiresAt: number; fetchedAt: number } | null = null;
+let bootstrapInFlight: Promise<BootstrapPayload> | null = null;
+const entryCache = new Map<number, { data: Record<string, unknown>; expiresAt: number }>();
+const historyCache = new Map<
+  number,
+  {
+    data: {
+      current?: Array<Record<string, unknown>>;
+      chips?: Array<{ event: number; name: string }>;
+    };
+    expiresAt: number;
+  }
+>();
+const leagueCache = new Map<string, { data: MiniLeagueData; expiresAt: number }>();
+
+// Circuit breaker: if Cloud Run egress IP is 403-blocked by Fastly WAF, route public read-only FPL JSON through relay
+let directFplBlockedUntil = 0;
+const isDirectFplBlocked = () => Date.now() < directFplBlockedUntil;
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V, maxSize = 250) {
+  if (map.size >= maxSize) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
 
 const POS_BY_TYPE: Record<number, Position> = {
   1: 'GKP',
@@ -64,29 +142,273 @@ const POS_BY_TYPE: Record<number, Position> = {
   4: 'FWD',
 };
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 6500): Promise<unknown> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'FPL-Oracle-Analytics/1.0',
-        Accept: 'application/json',
-      },
-    });
-    if (!res.ok) throw new Error(`Upstream HTTP ${res.status}`);
-    return await res.json();
-  } finally {
-    clearTimeout(timer);
+class UpstreamHttpError extends Error {
+  status: number;
+  constructor(status: number, message?: string) {
+    super(message ?? `Upstream HTTP ${status}`);
+    this.status = status;
   }
 }
 
-async function getBootstrapData(forceRefresh = false): Promise<BootstrapPayload> {
-  if (!forceRefresh && bootstrapCache && Date.now() < bootstrapCache.expiresAt) {
-    return bootstrapCache.data;
+const BROWSER_HEADER_PROFILES: Array<Record<string, string>> = [
+  {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'en-GB,en;q=0.9',
+  },
+  {
+    'User-Agent':
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1',
+    Accept: 'application/json, text/plain, */*',
+    'Accept-Language': 'en-US,en;q=0.9',
+  },
+];
+
+function assertOfficialFplUrl(url: string): URL {
+  const parsed = new URL(url);
+  if (parsed.origin !== 'https://fantasy.premierleague.com' || !parsed.pathname.startsWith('/api/')) {
+    throw new Error('Blocked non-FPL upstream URL');
+  }
+  return parsed;
+}
+
+function extractJsonFromRelay(text: string): unknown {
+  const markerIdx = text.indexOf('Markdown Content:');
+  const searchRegion = markerIdx >= 0 ? text.slice(markerIdx + 'Markdown Content:'.length) : text;
+  const objIdx = searchRegion.indexOf('{');
+  const arrIdx = searchRegion.indexOf('[');
+  let startIdx = -1;
+  if (objIdx !== -1 && arrIdx !== -1) startIdx = Math.min(objIdx, arrIdx);
+  else startIdx = objIdx !== -1 ? objIdx : arrIdx;
+  if (startIdx === -1) {
+    throw new Error('Relay did not return JSON content');
+  }
+  const parsed: unknown = JSON.parse(searchRegion.slice(startIdx).trim());
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    !Array.isArray(parsed) &&
+    typeof (parsed as Record<string, unknown>).detail === 'string' &&
+    /not found|no .* matches/i.test(String((parsed as Record<string, unknown>).detail))
+  ) {
+    throw new UpstreamHttpError(404, String((parsed as Record<string, unknown>).detail));
+  }
+  return parsed;
+}
+
+async function fetchViaHttp2(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs: number
+): Promise<{ status: number; data: unknown }> {
+  const parsed = assertOfficialFplUrl(url);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        client.close();
+      } catch {
+        // Ignore close errors
+      }
+      fn();
+    };
+
+    const client = http2.connect(parsed.origin);
+    const timer = setTimeout(() => {
+      finish(() => reject(new Error('HTTP/2 upstream timeout')));
+    }, timeoutMs);
+
+    client.on('error', (err) => {
+      finish(() => reject(err));
+    });
+
+    const req = client.request({
+      ':method': 'GET',
+      ':path': `${parsed.pathname}${parsed.search}`,
+      'user-agent': headers['User-Agent'],
+      accept: headers.Accept || 'application/json',
+      'accept-language': headers['Accept-Language'] || 'en-GB,en;q=0.9',
+    });
+
+    let statusCode = 0;
+    const chunks: Buffer[] = [];
+
+    req.on('response', (resHeaders) => {
+      statusCode = Number(resHeaders[':status'] ?? 0);
+    });
+    req.on('data', (chunk: Buffer) => {
+      chunks.push(chunk);
+    });
+    req.on('error', (err) => {
+      finish(() => reject(err));
+    });
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      if (statusCode < 200 || statusCode >= 300) {
+        finish(() => reject(new UpstreamHttpError(statusCode || 502, `Upstream HTTP ${statusCode}`)));
+        return;
+      }
+      try {
+        const data: unknown = JSON.parse(body);
+        finish(() => resolve({ status: statusCode, data }));
+      } catch (err) {
+        finish(() => reject(err));
+      }
+    });
+    req.end();
+  });
+}
+
+async function fetchViaFplRelay(url: string, timeoutMs: number): Promise<unknown> {
+  assertOfficialFplUrl(url);
+  const customProxy = process.env.FPL_PROXY_URL?.trim();
+  const relayUrls: Array<{ url: string; rawJson: boolean }> = [];
+  if (customProxy) {
+    const sep = customProxy.includes('?') ? '&' : '?';
+    relayUrls.push({ url: `${customProxy}${sep}url=${encodeURIComponent(url)}`, rawJson: true });
+  }
+  relayUrls.push({ url: `https://r.jina.ai/${url}`, rawJson: false });
+
+  let lastErr: unknown;
+  for (const relay of relayUrls) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(timeoutMs, 12000));
+    try {
+      const res = await fetch(relay.url, {
+        signal: controller.signal,
+        headers: {
+          Accept: relay.rawJson ? 'application/json' : 'text/plain',
+          'User-Agent': BROWSER_HEADER_PROFILES[0]['User-Agent'],
+        },
+      });
+      if (res.status === 404) {
+        throw new UpstreamHttpError(404, 'Not found');
+      }
+      if (!res.ok) {
+        throw new UpstreamHttpError(res.status, `Relay HTTP ${res.status}`);
+      }
+      if (relay.rawJson) {
+        return await res.json();
+      }
+      const text = await res.text();
+      return extractJsonFromRelay(text);
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof UpstreamHttpError && err.status === 404) {
+        throw err;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 10000, retries = 1): Promise<unknown> {
+  assertOfficialFplUrl(url);
+
+  // Fast path: if Cloud Run IP was already 403-blocked by FPL WAF recently, go straight to relay
+  if (isDirectFplBlocked()) {
+    let relayErr: unknown;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+      try {
+        return await fetchViaFplRelay(url, timeoutMs);
+      } catch (err) {
+        relayErr = err;
+        if (err instanceof UpstreamHttpError && (err.status === 404 || err.status === 400)) {
+          throw err;
+        }
+        if (attempt < retries) {
+          await new Promise((resolve) => setTimeout(resolve, 450 * (attempt + 1)));
+        }
+      }
+    }
+    console.warn('[FPL Relay Error]', url, relayErr instanceof Error ? relayErr.message : relayErr);
+    throw relayErr;
   }
 
+  let lastError: unknown;
+  let sawDirect403 = false;
+
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const headers = BROWSER_HEADER_PROFILES[attempt % BROWSER_HEADER_PROFILES.length];
+    try {
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers,
+      });
+      if (!res.ok) {
+        const err = new UpstreamHttpError(res.status, `Upstream HTTP ${res.status}`);
+        if (res.status === 404 || res.status === 400) {
+          throw err;
+        }
+        if (res.status === 403) {
+          sawDirect403 = true;
+          // Try native HTTP/2 once before falling back to relay (bypasses HTTP/1.1 undici blocks)
+          try {
+            const h2 = await fetchViaHttp2(url, headers, Math.min(timeoutMs, 7000));
+            return h2.data;
+          } catch (h2Err) {
+            if (h2Err instanceof UpstreamHttpError && h2Err.status === 404) {
+              throw h2Err;
+            }
+          }
+          // Cloud Run datacenter IP is 403-blocked by Fastly WAF: trip circuit breaker & use relay immediately
+          directFplBlockedUntil = Date.now() + 10 * 60_000;
+          console.warn('[FPL Direct 403] Switching to public FPL JSON relay for 10m:', url);
+          return await fetchViaFplRelay(url, timeoutMs);
+        }
+        throw err;
+      }
+      return await res.json();
+    } catch (err) {
+      lastError = err;
+      if (err instanceof UpstreamHttpError && (err.status === 404 || err.status === 400)) {
+        throw err;
+      }
+      if (sawDirect403) {
+        break;
+      }
+      if (attempt < retries) {
+        await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  console.warn('[FPL Upstream Error]', url, lastError instanceof Error ? lastError.message : lastError);
+  throw lastError;
+}
+
+async function getBootstrapData(forceRefresh = false): Promise<BootstrapPayload> {
+  const now = Date.now();
+  // Prevent burst storms against FPL API while still keeping live data fresh (30s force cooldown, 3m normal TTL)
+  if (bootstrapCache) {
+    if (!forceRefresh && now < bootstrapCache.expiresAt) {
+      return bootstrapCache.data;
+    }
+    if (forceRefresh && bootstrapCache.data.isLiveApi && now - bootstrapCache.fetchedAt < 30_000) {
+      return bootstrapCache.data;
+    }
+  }
+
+  if (bootstrapInFlight) {
+    return bootstrapInFlight;
+  }
+
+  bootstrapInFlight = fetchBootstrapDataInternal().finally(() => {
+    bootstrapInFlight = null;
+  });
+  return bootstrapInFlight;
+}
+
+async function fetchBootstrapDataInternal(): Promise<BootstrapPayload> {
   try {
     // Live FPL API plug-in point: bootstrap-static + fixtures
     const [rawBoot, rawFix] = await Promise.all([
@@ -228,9 +550,12 @@ async function getBootstrapData(forceRefresh = false): Promise<BootstrapPayload>
       lastUpdated: new Date().toISOString(),
     };
 
-    bootstrapCache = { data: payload, expiresAt: Date.now() + 45 * 1000 };
+    bootstrapCache = { data: payload, expiresAt: Date.now() + 180 * 1000, fetchedAt: Date.now() };
     return payload;
   } catch {
+    if (bootstrapCache?.data.isLiveApi) {
+      return bootstrapCache.data;
+    }
     // Graceful offline / sandbox fallback so app works immediately out of the box
     const fallback: BootstrapPayload = {
       seasonLabel: deriveSeasonLabel(FALLBACK_EVENTS),
@@ -243,7 +568,7 @@ async function getBootstrapData(forceRefresh = false): Promise<BootstrapPayload>
       isLiveApi: false,
       lastUpdated: new Date().toISOString(),
     };
-    bootstrapCache = { data: fallback, expiresAt: Date.now() + 30 * 1000 };
+    bootstrapCache = { data: fallback, expiresAt: Date.now() + 30 * 1000, fetchedAt: Date.now() };
     return fallback;
   }
 }
@@ -264,9 +589,16 @@ async function fetchClassicLeagueStandings(
   fallbackCaptainId = 0,
   fallbackName = 'Mini-League'
 ): Promise<MiniLeagueData | null> {
+  const cacheKey = `${leagueId}:${currentGw}`;
+  const cached = leagueCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.data;
+  }
+
   const standings = (await fetchJsonWithTimeout(
     `${FPL_API_BASE}/leagues-classic/${leagueId}/standings/?page_standings=1`,
-    7000
+    9000,
+    1
   )) as {
     league?: { id?: number; name?: string };
     standings?: { results?: Array<Record<string, unknown>> };
@@ -275,53 +607,76 @@ async function fetchClassicLeagueStandings(
   const rawResults = standings.standings?.results ?? [];
   if (rawResults.length === 0) return null;
 
-  const topResults = rawResults.slice(0, 12);
-  const rivals = await Promise.all(
-    topResults.map(async (r) => {
-      const rid = Number(r.entry);
-      const baseRow = {
-        entryId: rid,
-        managerName: String(r.player_name ?? 'Manager'),
-        teamName: String(r.entry_name ?? 'FPL XI'),
-        rank: Number(r.rank ?? 1),
-        lastRank: Number(r.last_rank ?? r.rank ?? 1),
-        gwPoints: Number(r.event_total ?? 0),
-        totalPoints: Number(r.total ?? 0),
-      };
-      try {
-        const rp = (await fetchJsonWithTimeout(
-          `${FPL_API_BASE}/entry/${rid}/event/${currentGw}/picks/`,
-          3500
-        )) as {
-          active_chip?: string | null;
-          picks?: Array<{ element: number; position: number; is_captain: boolean }>;
+  const topResults = rawResults.slice(0, 10);
+  const deepPickLimit = isDirectFplBlocked() ? 5 : 10;
+  const batchSize = isDirectFplBlocked() ? 2 : 3;
+  // Throttle rival picks into small batches so neither FPL WAF nor fallback relay gets rate-limited
+  const rivals: MiniLeagueData['rivals'] = [];
+  for (let i = 0; i < topResults.length; i += batchSize) {
+    const chunk = topResults.slice(i, i + batchSize);
+    const chunkRows = await Promise.all(
+      chunk.map(async (r, chunkIdx) => {
+        const globalIdx = i + chunkIdx;
+        const rid = Number(r.entry);
+        const baseRow = {
+          entryId: rid,
+          managerName: String(r.player_name ?? 'Manager'),
+          teamName: String(r.entry_name ?? 'FPL XI'),
+          rank: Number(r.rank ?? 1),
+          lastRank: Number(r.last_rank ?? r.rank ?? 1),
+          gwPoints: Number(r.event_total ?? 0),
+          totalPoints: Number(r.total ?? 0),
         };
-        const rPicks = rp.picks ?? [];
-        const cap = rPicks.find((pk) => pk.is_captain);
-        return {
-          ...baseRow,
-          activeChip: rp.active_chip ?? null,
-          captainId: cap ? Number(cap.element) : fallbackCaptainId,
-          starterIds: rPicks.filter((pk) => pk.position <= 11).map((pk) => Number(pk.element)),
-        };
-      } catch {
-        // Keep real standings row even if individual rival picks endpoint timed out
-        return {
-          ...baseRow,
-          activeChip: null,
-          captainId: fallbackCaptainId,
-          starterIds: [] as number[],
-        };
-      }
-    })
-  );
+        if (globalIdx >= deepPickLimit) {
+          return {
+            ...baseRow,
+            activeChip: null,
+            captainId: fallbackCaptainId,
+            starterIds: [] as number[],
+          };
+        }
+        try {
+          const rp = (await fetchJsonWithTimeout(
+            `${FPL_API_BASE}/entry/${rid}/event/${currentGw}/picks/`,
+            5500,
+            0
+          )) as {
+            active_chip?: string | null;
+            picks?: Array<{ element: number; position: number; is_captain: boolean }>;
+          };
+          const rPicks = rp.picks ?? [];
+          const cap = rPicks.find((pk) => pk.is_captain);
+          return {
+            ...baseRow,
+            activeChip: rp.active_chip ?? null,
+            captainId: cap ? Number(cap.element) : fallbackCaptainId,
+            starterIds: rPicks.filter((pk) => pk.position <= 11).map((pk) => Number(pk.element)),
+          };
+        } catch {
+          // Keep real standings row even if individual rival picks endpoint timed out
+          return {
+            ...baseRow,
+            activeChip: null,
+            captainId: fallbackCaptainId,
+            starterIds: [] as number[],
+          };
+        }
+      })
+    );
+    rivals.push(...chunkRows);
+    if (i + batchSize < Math.min(topResults.length, deepPickLimit)) {
+      await new Promise((resolve) => setTimeout(resolve, isDirectFplBlocked() ? 220 : 120));
+    }
+  }
 
-  return {
+  const leagueData: MiniLeagueData = {
     id: Number(standings.league?.id ?? leagueId),
     name: String(standings.league?.name ?? fallbackName),
     managerCount: rawResults.length,
     rivals,
   };
+  setBoundedCache(leagueCache, cacheKey, { data: leagueData, expiresAt: Date.now() + 300 * 1000 });
+  return leagueData;
 }
 
 app.get('/api/fpl/league/:leagueId', async (req, res) => {
@@ -369,110 +724,247 @@ app.get('/api/fpl/manager/:id', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawId = String(req.params.id ?? '').trim();
   if (!/^\d{1,10}$/.test(rawId)) {
-    res.status(400).json({ error: 'Please enter a valid numeric FPL Manager ID (1–10 digits).' });
+    res.status(400).json({ error: 'Please enter a valid numeric FPL Manager ID (digits only).' });
     return;
   }
   const managerId = Number.parseInt(rawId, 10);
-  const bootstrap = await getBootstrapData();
+  if (!Number.isFinite(managerId) || managerId <= 0) {
+    res.status(400).json({ error: 'FPL Manager ID must be greater than 0.' });
+    return;
+  }
 
-  // Demo IDs always resolve cleanly if offline or if upstream fails
-  if (!bootstrap.isLiveApi || [123456, 482910, 777777].includes(managerId)) {
-    if (!bootstrap.isLiveApi) {
-      res.json(buildFallbackManagerProfile(managerId));
+  const isPreviewOnly = req.query.preview === '1' || req.query.preview === 'true';
+
+  // Step 1: Strictly verify the real official FPL Manager entry first (1 single lightweight call!)
+  let entry: Record<string, unknown>;
+  const cachedEntry = entryCache.get(managerId);
+  if (cachedEntry && Date.now() < cachedEntry.expiresAt) {
+    entry = cachedEntry.data;
+  } else {
+    try {
+      entry = (await fetchJsonWithTimeout(
+        `${FPL_API_BASE}/entry/${managerId}/`,
+        11000,
+        2
+      )) as Record<string, unknown>;
+      if (entry && entry.id) {
+        setBoundedCache(entryCache, managerId, {
+          data: entry,
+          expiresAt: Date.now() + 180 * 1000,
+        });
+      }
+    } catch (err) {
+      if (err instanceof UpstreamHttpError && err.status === 404) {
+        res.status(404).json({
+          error: `No Fantasy Premier League team was found with Manager ID #${managerId}. Double-check your ID on fantasy.premierleague.com → Points → URL /entry/YOUR_ID/.`,
+        });
+        return;
+      }
+      const statusHint =
+        err instanceof UpstreamHttpError ? ` (Premier League HTTP ${err.status})` : '';
+      res.status(502).json({
+        error: `Could not reach the official Premier League server to verify that Manager ID right now${statusHint}. Please wait 5 seconds and try again.`,
+      });
       return;
     }
   }
 
-  try {
-    const entry = (await fetchJsonWithTimeout(`${FPL_API_BASE}/entry/${managerId}/`)) as Record<
-      string,
-      unknown
-    >;
-    const picksPayload = (await fetchJsonWithTimeout(
-      `${FPL_API_BASE}/entry/${managerId}/event/${bootstrap.currentGw}/picks/`
-    )) as {
-      active_chip?: string | null;
-      entry_history?: Record<string, unknown>;
-      picks?: Array<Record<string, unknown>>;
-    };
-
-    const picks = (picksPayload.picks ?? []).map((p) => ({
-      playerId: Number(p.element),
-      position: Number(p.position),
-      multiplier: Number(p.multiplier ?? 1) as 0 | 1 | 2 | 3,
-      isCaptain: Boolean(p.is_captain),
-      isViceCaptain: Boolean(p.is_vice_captain),
-    }));
-
-    const eh = picksPayload.entry_history ?? {};
-    const fallbackProfile = buildFallbackManagerProfile(managerId);
-    const classicLeagues = ((entry.leagues as Record<string, unknown> | undefined)?.classic ??
-      []) as Array<Record<string, unknown>>;
-
-    // Preserve ALL leagues the manager belongs to (Private Mini-Leagues first, then Public/Overall)
-    const seenLeagueIds = new Set<number>();
-    const allLeagues: ManagerLeagueSummary[] = [];
-    for (const l of classicLeagues) {
-      const lid = Number(l.id ?? 0);
-      if (!lid || seenLeagueIds.has(lid)) continue;
-      seenLeagueIds.add(lid);
-      allLeagues.push({
-        id: lid,
-        name: String(l.name ?? `League #${lid}`),
-        leagueType: l.league_type === 'x' ? 'private' : 'public',
-        rank: Number(l.entry_rank ?? 0),
-        lastRank: Number(l.entry_last_rank ?? l.entry_rank ?? 0),
-        entryCount:
-          l.rank_count === null || l.rank_count === undefined ? null : Number(l.rank_count),
-      });
-    }
-    allLeagues.sort((a, b) => {
-      if (a.leagueType !== b.leagueType) return a.leagueType === 'private' ? -1 : 1;
-      return a.name.localeCompare(b.name);
+  if (!entry || !entry.id) {
+    res.status(404).json({
+      error: `No Fantasy Premier League team was found with Manager ID #${managerId}.`,
     });
+    return;
+  }
 
-    const primaryLeague = allLeagues.find((l) => l.leagueType === 'private') ?? allLeagues[0];
+  const classicLeagues = ((entry.leagues as Record<string, unknown> | undefined)?.classic ??
+    []) as Array<Record<string, unknown>>;
 
-    // Load live standings for the primary league (user can switch to any other league on demand)
-    let miniLeague = fallbackProfile.miniLeague;
-    if (primaryLeague) {
-      try {
-        const fetched = await fetchClassicLeagueStandings(
-          primaryLeague.id,
-          bootstrap.currentGw,
-          picks[0]?.playerId ?? 0,
-          primaryLeague.name
-        );
-        if (fetched) {
-          miniLeague = fetched;
-        }
-      } catch {
-        // Keep realistic mini-league structure if standings endpoint is rate-limited
-      }
-    }
+  // Preserve ALL leagues the manager belongs to (Private Mini-Leagues first, then Public/Overall)
+  const seenLeagueIds = new Set<number>();
+  const allLeagues: ManagerLeagueSummary[] = [];
+  for (const l of classicLeagues) {
+    const lid = Number(l.id ?? 0);
+    if (!lid || seenLeagueIds.has(lid)) continue;
+    seenLeagueIds.add(lid);
+    allLeagues.push({
+      id: lid,
+      name: String(l.name ?? `League #${lid}`),
+      leagueType: l.league_type === 'x' ? 'private' : 'public',
+      rank: Number(l.entry_rank ?? 0),
+      lastRank: Number(l.entry_last_rank ?? l.entry_rank ?? 0),
+      entryCount:
+        l.rank_count === null || l.rank_count === undefined ? null : Number(l.rank_count),
+    });
+  }
+  allLeagues.sort((a, b) => {
+    if (a.leagueType !== b.leagueType) return a.leagueType === 'private' ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
 
-    const profile: ManagerProfile = {
-      id: managerId,
-      managerName: `${String(entry.player_first_name ?? '')} ${String(entry.player_last_name ?? '')}`.trim() || `Manager #${managerId}`,
-      teamName: String(entry.name ?? `FPL Squad #${managerId}`),
-      overallRank: Number(eh.overall_rank ?? entry.summary_overall_rank ?? 0),
-      lastOverallRank: Number(eh.overall_rank ?? entry.summary_overall_rank ?? 0),
-      overallPoints: Number(eh.total_points ?? entry.summary_overall_points ?? 0),
-      gameweekPoints: Number(eh.points ?? entry.summary_event_points ?? 0),
-      teamValue: Number((Number(eh.value ?? 1000) / 10).toFixed(1)),
-      bank: Number((Number(eh.bank ?? 0) / 10).toFixed(1)),
+  const primaryLeague = allLeagues.find((l) => l.leagueType === 'private') ?? allLeagues[0];
+  const fallbackProfile = buildFallbackManagerProfile(managerId);
+  const officialManagerName =
+    `${String(entry.player_first_name ?? '')} ${String(entry.player_last_name ?? '')}`.trim() ||
+    `Manager #${managerId}`;
+  const officialTeamName = String(entry.name ?? `FPL Squad #${managerId}`).trim();
+  const regionName = String(entry.player_region_name ?? '').trim();
+
+  // Fast 1-request preview mode for onboarding confirmation (avoids any burst requests!)
+  if (isPreviewOnly) {
+    const rawPreviewVal = Number(entry.last_deadline_value ?? 1000);
+    const rawPreviewBank = Number(entry.last_deadline_bank ?? 0);
+    const previewProfile: ManagerProfile = {
+      id: Number(entry.id),
+      managerName: officialManagerName,
+      teamName: officialTeamName,
+      regionName: regionName || undefined,
+      overallRank: Number(entry.summary_overall_rank ?? 0),
+      lastOverallRank: Number(entry.summary_overall_rank ?? 0),
+      overallPoints: Number(entry.summary_overall_points ?? 0),
+      gameweekPoints: Number(entry.summary_event_points ?? 0),
+      teamValue: Number((rawPreviewVal / 10).toFixed(1)),
+      bank: Number((rawPreviewBank / 10).toFixed(1)),
       freeTransfers: 1,
-      activeChip: picksPayload.active_chip ?? null,
-      picks: picks.length === 15 ? picks : fallbackProfile.picks,
-      miniLeague,
-      leagues: allLeagues.length > 0 ? allLeagues : fallbackProfile.leagues,
+      activeChip: null,
+      picks: fallbackProfile.picks,
+      miniLeague: primaryLeague
+        ? {
+            id: primaryLeague.id,
+            name: primaryLeague.name,
+            managerCount: primaryLeague.entryCount ?? 0,
+            rivals: [],
+          }
+        : fallbackProfile.miniLeague,
+      leagues: allLeagues,
       isLiveSynced: true,
     };
-
-    res.json(profile);
-  } catch {
-    res.json(buildFallbackManagerProfile(managerId));
+    res.json(previewProfile);
+    return;
   }
+
+  // Full dashboard load: fetch manager's actual picks & primary league standings
+  const bootstrap = await getBootstrapData();
+  const targetGw =
+    Number(entry.current_event) > 0 ? Number(entry.current_event) : bootstrap.currentGw;
+
+  let picksPayload: {
+    active_chip?: string | null;
+    entry_history?: Record<string, unknown>;
+    picks?: Array<Record<string, unknown>>;
+  } | null = null;
+
+  const gwAttempts = targetGw > 1 ? [targetGw, targetGw - 1] : [targetGw];
+  for (const gw of gwAttempts) {
+    try {
+      picksPayload = (await fetchJsonWithTimeout(
+        `${FPL_API_BASE}/entry/${managerId}/event/${gw}/picks/`,
+        9000,
+        1
+      )) as {
+        active_chip?: string | null;
+        entry_history?: Record<string, unknown>;
+        picks?: Array<Record<string, unknown>>;
+      };
+      if (Array.isArray(picksPayload.picks) && picksPayload.picks.length > 0) {
+        break;
+      }
+    } catch {
+      // Try previous GW if current GW picks are not yet published for this manager
+    }
+  }
+
+  const picks = (picksPayload?.picks ?? []).map((p) => ({
+    playerId: Number(p.element),
+    position: Number(p.position),
+    multiplier: Number(p.multiplier ?? 1) as 0 | 1 | 2 | 3,
+    isCaptain: Boolean(p.is_captain),
+    isViceCaptain: Boolean(p.is_vice_captain),
+  }));
+
+  const eh = picksPayload?.entry_history ?? {};
+
+  // Load live standings for the primary league (user can switch to any other league on demand)
+  let miniLeague: MiniLeagueData = primaryLeague
+    ? {
+        id: primaryLeague.id,
+        name: primaryLeague.name,
+        managerCount: primaryLeague.entryCount ?? 0,
+        rivals: [],
+      }
+    : fallbackProfile.miniLeague;
+
+  if (primaryLeague) {
+    try {
+      const fetched = await fetchClassicLeagueStandings(
+        primaryLeague.id,
+        targetGw,
+        picks[0]?.playerId ?? 0,
+        primaryLeague.name
+      );
+      if (fetched) {
+        miniLeague = fetched;
+      }
+    } catch {
+      // Keep league header if standings endpoint is temporarily rate-limited
+    }
+  }
+
+  // Compute real available Free Transfers (1-5 FT) from official PL history (cached 3 min)
+  let syncedFreeTransfers = 1;
+  try {
+    let rawHistory = historyCache.get(managerId);
+    if (!rawHistory || Date.now() >= rawHistory.expiresAt) {
+      const fetchedHistory = (await fetchJsonWithTimeout(
+        `${FPL_API_BASE}/entry/${managerId}/history/`,
+        8000,
+        1
+      )) as {
+        current?: Array<Record<string, unknown>>;
+        chips?: Array<{ event: number; name: string }>;
+      };
+      if (Array.isArray(fetchedHistory.current) && fetchedHistory.current.length > 0) {
+        rawHistory = { data: fetchedHistory, expiresAt: Date.now() + 180 * 1000 };
+        setBoundedCache(historyCache, managerId, rawHistory);
+      }
+    }
+    if (rawHistory && Array.isArray(rawHistory.data.current)) {
+      syncedFreeTransfers = computeFreeTransfersFromHistory(
+        rawHistory.data.current.map((row) => ({
+          event: Number(row.event),
+          event_transfers: Number(row.event_transfers ?? 0),
+          event_transfers_cost: Number(row.event_transfers_cost ?? 0),
+        })),
+        rawHistory.data.chips ?? [],
+        Number(entry.started_event ?? 1)
+      );
+    }
+  } catch {
+    // Keep default 1 FT if history endpoint is temporarily unavailable
+  }
+
+  const rawTeamValue = Number(eh.value ?? entry.last_deadline_value ?? 1000);
+  const rawBank = Number(eh.bank ?? entry.last_deadline_bank ?? 0);
+
+  const profile: ManagerProfile = {
+    id: Number(entry.id),
+    managerName: officialManagerName,
+    teamName: officialTeamName,
+    regionName: regionName || undefined,
+    overallRank: Number(eh.overall_rank ?? entry.summary_overall_rank ?? 0),
+    lastOverallRank: Number(entry.summary_overall_rank ?? eh.overall_rank ?? 0),
+    overallPoints: Number(eh.total_points ?? entry.summary_overall_points ?? 0),
+    gameweekPoints: Number(eh.points ?? entry.summary_event_points ?? 0),
+    teamValue: Number((rawTeamValue / 10).toFixed(1)),
+    bank: Number((rawBank / 10).toFixed(1)),
+    freeTransfers: syncedFreeTransfers,
+    activeChip: picksPayload?.active_chip ?? null,
+    picks: picks.length === 15 ? picks : fallbackProfile.picks,
+    miniLeague,
+    leagues: allLeagues,
+    isLiveSynced: true,
+  };
+
+  res.json(profile);
 });
 
 app.get('/api/fpl/manager/:id/history', async (req, res) => {
@@ -521,10 +1013,20 @@ app.get('/api/fpl/manager/:id/history', async (req, res) => {
   }
 
   try {
-    const raw = (await fetchJsonWithTimeout(`${FPL_API_BASE}/entry/${managerId}/history/`)) as {
-      current?: Array<Record<string, unknown>>;
-      chips?: Array<{ event: number; name: string }>;
-    };
+    let cachedHist = historyCache.get(managerId);
+    if (!cachedHist || Date.now() >= cachedHist.expiresAt) {
+      const fetched = (await fetchJsonWithTimeout(`${FPL_API_BASE}/entry/${managerId}/history/`)) as {
+        current?: Array<Record<string, unknown>>;
+        chips?: Array<{ event: number; name: string }>;
+      };
+      if (!Array.isArray(fetched.current) || fetched.current.length === 0) {
+        throw new Error('No live history');
+      }
+      cachedHist = { data: fetched, expiresAt: Date.now() + 180 * 1000 };
+      setBoundedCache(historyCache, managerId, cachedHist);
+    }
+
+    const raw = cachedHist.data;
     if (!Array.isArray(raw.current) || raw.current.length === 0) {
       throw new Error('No live history');
     }
@@ -538,30 +1040,53 @@ app.get('/api/fpl/manager/:id/history', async (req, res) => {
         totalPoints: Number(row.total_points ?? 0),
         overallRank: Number(row.overall_rank ?? 0),
         pointsOnBench: Number(row.points_on_bench ?? 0),
+        transfers: Number(row.event_transfers ?? 0),
         transfersCost: Number(row.event_transfers_cost ?? 0),
         chipPlayed: chipByGw.get(ev) ?? null,
       };
     });
-    res.json({ history, isLive: true });
+    const freeTransfers = computeFreeTransfersFromHistory(
+      raw.current.map((row) => ({
+        event: Number(row.event),
+        event_transfers: Number(row.event_transfers ?? 0),
+        event_transfers_cost: Number(row.event_transfers_cost ?? 0),
+      })),
+      raw.chips ?? []
+    );
+    res.json({ history, freeTransfers, isLive: true });
   } catch {
-    res.json({ history: buildFallbackHistory(), isLive: false });
+    res.json({ history: buildFallbackHistory(), freeTransfers: 1, isLive: false });
   }
 });
 
 // ---------------------------------------------------------------------------
 // 2. GEMINI-POWERED FPL COPILOT (SERVER-SIDE ONLY)
 // ---------------------------------------------------------------------------
-const geminiAi = process.env.GEMINI_API_KEY
-  ? new GoogleGenAI({
-      apiKey: process.env.GEMINI_API_KEY,
+let cachedGeminiAi: GoogleGenAI | null = null;
+let cachedGeminiKey = '';
+
+function getGeminiClient(): GoogleGenAI | null {
+  const key = process.env.GEMINI_API_KEY?.trim() ?? '';
+  if (!key) return null;
+  if (!cachedGeminiAi || cachedGeminiKey !== key) {
+    cachedGeminiKey = key;
+    cachedGeminiAi = new GoogleGenAI({
+      apiKey: key,
       httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    })
-  : null;
+    });
+  }
+  return cachedGeminiAi;
+}
+
+const COPILOT_SYSTEM_INSTRUCTION =
+  'You are FPL Oracle Copilot, a sharp, concise Fantasy Premier League data analyst. Give concrete, data-backed recommendations using the manager squad context provided (expected points xPts, fixture difficulty, injuries/suspensions, set-piece takers, and BGW/DGW chip timing). Keep responses structured in 3–5 concise bullet points plus a clear 1-line **Verdict:** at the end. Never fabricate scores that contradict the provided context.';
 
 app.post('/api/copilot', async (req, res) => {
-  const { prompt, squadContext } = req.body as {
+  const { prompt, squadContext, history, stream: wantStream } = req.body as {
     prompt?: unknown;
     squadContext?: unknown;
+    history?: unknown;
+    stream?: unknown;
   };
 
   if (typeof prompt !== 'string' || prompt.trim().length < 2 || prompt.length > 1000) {
@@ -569,10 +1094,11 @@ app.post('/api/copilot', async (req, res) => {
     return;
   }
 
+  const geminiAi = getGeminiClient();
   if (!geminiAi) {
     res.status(503).json({
       error:
-        'Gemini API key is not configured on the server. Please add GEMINI_API_KEY in Settings > Secrets.',
+        'Gemini API key is not configured on the server. Please check GEMINI_API_KEY in Settings > Secrets.',
     });
     return;
   }
@@ -580,14 +1106,86 @@ app.post('/api/copilot', async (req, res) => {
   const contextStr =
     typeof squadContext === 'string' ? squadContext.slice(0, 4000) : 'No squad context provided.';
 
+  const priorHistoryLines: string[] = [];
+  if (Array.isArray(history)) {
+    const safeRecent = history.slice(-6);
+    for (const item of safeRecent) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item.role === 'user' || item.role === 'assistant') &&
+        typeof item.content === 'string' &&
+        item.content.trim().length > 0
+      ) {
+        const speaker = item.role === 'user' ? 'Manager' : 'Copilot';
+        priorHistoryLines.push(`${speaker}: ${item.content.trim().slice(0, 600)}`);
+      }
+    }
+  }
+
+  const historyBlock =
+    priorHistoryLines.length > 0
+      ? `\n\nRecent Conversation:\n${priorHistoryLines.join('\n')}`
+      : '';
+
+  const fullInput = `Current Squad & Gameweek Context:\n${contextStr}${historyBlock}\n\nManager Question: ${prompt.trim()}`;
+
+  const useStream = wantStream === true;
+
+  if (useStream) {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const writeSse = (payload: Record<string, unknown>) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      const eventStream = await geminiAi.interactions.create({
+        model: 'gemini-helium',
+        input: fullInput,
+        system_instruction: COPILOT_SYSTEM_INSTRUCTION,
+        generation_config: {
+          thinking_level: 'minimal',
+        },
+        stream: true,
+        store: false,
+      });
+
+      let fullText = '';
+      for await (const ev of eventStream) {
+        if (ev.event_type === 'step.delta' && ev.delta?.type === 'text' && ev.delta.text) {
+          fullText += ev.delta.text;
+          writeSse({ delta: ev.delta.text });
+        }
+      }
+
+      if (!fullText.trim()) {
+        writeSse({ error: 'Copilot returned an empty response. Please try again.' });
+      } else {
+        writeSse({ done: true });
+      }
+      res.end();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to reach Gemini API';
+      writeSse({ error: `FPL Copilot could not complete the request: ${message}` });
+      res.end();
+    }
+    return;
+  }
+
   try {
     const interaction = await geminiAi.interactions.create({
-      model: 'gemini-4-hydrogen',
-      input: `Manager Question: ${prompt.trim()}\n\nCurrent Squad & Gameweek Context:\n${contextStr}`,
-      system_instruction:
-        'You are FPL Oracle Copilot, a sharp, concise Fantasy Premier League data analyst. Give concrete, data-backed recommendations using the manager squad context provided (expected points xPts to 1 decimal place, fixture difficulty, injuries/suspensions, set-piece takers, and BGW/DGW chip timing). Keep responses structured in 3–5 concise bullet points plus a clear 1-line verdict. Never fabricate scores that contradict the provided context.',
+      model: 'gemini-helium',
+      input: fullInput,
+      system_instruction: COPILOT_SYSTEM_INSTRUCTION,
       generation_config: {
-        thinking_level: 'low',
+        thinking_level: 'minimal',
       },
       store: false,
     });
@@ -610,27 +1208,69 @@ app.post('/api/copilot', async (req, res) => {
 // ---------------------------------------------------------------------------
 // 3. PAYSTACK (+ STRIPE-READY) PAYMENT ROUTES
 // ---------------------------------------------------------------------------
-const PLANS: Record<'monthly' | 'season', { name: string; amountNgn: number; amountUsdCents: number; billingTerms: string }> = {
+type BillingCurrency = 'NGN' | 'USD' | 'GBP';
+
+const ALLOWED_CURRENCIES: readonly BillingCurrency[] = ['NGN', 'USD', 'GBP'] as const;
+
+const PLANS: Record<
+  'monthly' | 'season',
+  {
+    name: string;
+    amountNgn: number;
+    prices: Record<BillingCurrency, { displayAmount: number; minorUnits: number; symbol: string }>;
+    billingTermsByCurrency: Record<BillingCurrency, string>;
+    billingTerms: string;
+  }
+> = {
   monthly: {
     name: 'FPL Oracle Pro — Monthly Pass',
     amountNgn: 1000,
-    amountUsdCents: 299,
+    prices: {
+      NGN: { displayAmount: 1000, minorUnits: 1000 * 100, symbol: '₦' },
+      USD: { displayAmount: 4, minorUnits: 4 * 100, symbol: '$' },
+      GBP: { displayAmount: 3, minorUnits: 3 * 100, symbol: '£' },
+    },
+    billingTermsByCurrency: {
+      NGN: '₦1,000 billed monthly · Cancel anytime with 1 click',
+      USD: '$4 billed monthly · Cancel anytime with 1 click',
+      GBP: '£3 billed monthly · Cancel anytime with 1 click',
+    },
     billingTerms: '₦1,000 billed monthly · Cancel anytime with 1 click',
   },
   season: {
     name: 'FPL Oracle Pro — Full Season Pass',
     amountNgn: 6500,
-    amountUsdCents: 1499,
+    prices: {
+      NGN: { displayAmount: 6500, minorUnits: 6500 * 100, symbol: '₦' },
+      USD: { displayAmount: 25, minorUnits: 25 * 100, symbol: '$' },
+      GBP: { displayAmount: 19, minorUnits: 19 * 100, symbol: '£' },
+    },
+    billingTermsByCurrency: {
+      NGN: '₦6,500 one-time payment · Valid through GW 38 · No auto-renewal',
+      USD: '$25 one-time payment · Valid through GW 38 · No auto-renewal',
+      GBP: '£19 one-time payment · Valid through GW 38 · No auto-renewal',
+    },
     billingTerms: '₦6,500 one-time payment · Valid through GW 38 · No auto-renewal',
   },
 };
+
+function sanitizeCurrency(raw: unknown): BillingCurrency {
+  if (typeof raw === 'string') {
+    const upper = raw.trim().toUpperCase();
+    if ((ALLOWED_CURRENCIES as readonly string[]).includes(upper)) {
+      return upper as BillingCurrency;
+    }
+  }
+  return 'NGN';
+}
 
 interface VerifiedReceiptRecord {
   reference: string;
   planId: 'monthly' | 'season';
   planName: string;
   amountNgn: number;
-  currency: 'NGN';
+  displayAmount?: number;
+  currency: BillingCurrency;
   email: string;
   channel: 'Card' | 'Bank Transfer' | 'USSD' | 'Apple / Google Pay' | 'Direct Bank Transfer';
   merchantName: string;
@@ -681,16 +1321,16 @@ const directTransferClaims = new Map<string, StoredTransferClaim>();
 const usersById = new Map<string, StoredUserAccount>();
 const userIdByEmail = new Map<string, string>();
 
-const DEFAULT_ADMIN_EMAIL = 'dahagames72@gmail.com';
+const DEFAULT_ADMIN_EMAILS = ['devbytehq247@gmail.com', 'dahagames72@gmail.com'];
 const AUTH_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
 
 function getConfiguredAdminEmails(): string[] {
-  const raw = (process.env.ADMIN_EMAIL || DEFAULT_ADMIN_EMAIL).trim();
-  const list = raw
+  const raw = (process.env.ADMIN_EMAIL || '').trim();
+  const fromEnv = raw
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e));
-  return list.length > 0 ? list : [DEFAULT_ADMIN_EMAIL];
+  return Array.from(new Set([...DEFAULT_ADMIN_EMAILS, ...fromEnv]));
 }
 
 function isAdminEmail(email: string): boolean {
@@ -795,9 +1435,9 @@ function sanitizeHttpsUrl(raw: string | undefined): string {
 
 function getCorporateBankDetails() {
   return {
-    bankName: (process.env.MERCHANT_BANK_NAME || 'Moniepoint MFB').trim(),
-    accountNumber: (process.env.MERCHANT_ACCOUNT_NUMBER || '8029145620').trim(),
-    accountName: (process.env.MERCHANT_ACCOUNT_NAME || 'FPL Oracle Analytics Ltd').trim(),
+    bankName: (process.env.MERCHANT_BANK_NAME || 'OPAY').trim(),
+    accountNumber: (process.env.MERCHANT_ACCOUNT_NUMBER || '9133506422').trim(),
+    accountName: (process.env.MERCHANT_ACCOUNT_NAME || 'Abdullah Ademola Muideen Salaudeen').trim(),
   };
 }
 
@@ -957,18 +1597,20 @@ app.get('/api/payments/config', (_req, res) => {
     paystackKeyStatus: keyInfo.status,
     stripeConfigured: Boolean((process.env.STRIPE_SECRET_KEY ?? '').trim().match(/^sk_(live|test)_/)),
     merchantName: (process.env.MERCHANT_NAME ?? 'FPL Oracle').trim() || 'FPL Oracle',
-    supportEmail: (process.env.MERCHANT_SUPPORT_EMAIL ?? 'dahagames72@gmail.com').trim() || 'dahagames72@gmail.com',
+    supportEmail: (process.env.MERCHANT_SUPPORT_EMAIL ?? 'devbytehq247@gmail.com').trim() || 'devbytehq247@gmail.com',
     hasWhatsappAccess: Boolean(sanitizeWhatsappDigits(process.env.MERCHANT_WHATSAPP_NUMBER)),
     hasBookingAccess: Boolean(sanitizeHttpsUrl(process.env.MERCHANT_BOOKING_URL)),
+    supportedCurrencies: ALLOWED_CURRENCIES,
     corporateBank: getCorporateBankDetails(),
   });
 });
 
 app.post('/api/payments/paystack/initialize', async (req, res) => {
-  const { planId, email, channel } = req.body as {
+  const { planId, email, channel, currency } = req.body as {
     planId?: unknown;
     email?: unknown;
     channel?: unknown;
+    currency?: unknown;
   };
 
   if (planId !== 'monthly' && planId !== 'season') {
@@ -981,12 +1623,15 @@ app.post('/api/payments/paystack/initialize', async (req, res) => {
     return;
   }
 
+  const selectedCurrency = sanitizeCurrency(currency);
   const allowedChannels = ['Card', 'Bank Transfer', 'USSD', 'Apple / Google Pay'] as const;
   const selectedChannel = allowedChannels.includes(channel as (typeof allowedChannels)[number])
     ? (channel as (typeof allowedChannels)[number])
     : 'Card';
 
   const plan = PLANS[planId];
+  const priceSpec = plan.prices[selectedCurrency];
+  const billingTerms = plan.billingTermsByCurrency[selectedCurrency];
   const reference = `FPLO-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
   const callbackUrl = process.env.APP_URL
     ? `${process.env.APP_URL.replace(/\/$/, '')}/?reference=${encodeURIComponent(reference)}`
@@ -1005,6 +1650,11 @@ app.post('/api/payments/paystack/initialize', async (req, res) => {
   // LIVE PAYSTACK API INTEGRATION (active when a valid sk_test_ or sk_live_ key is configured)
   if (keyInfo.secretKey) {
     try {
+      const paystackChannels =
+        selectedCurrency === 'NGN'
+          ? ['card', 'bank', 'ussd', 'bank_transfer', 'apple_pay']
+          : ['card', 'apple_pay'];
+
       const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
         method: 'POST',
         headers: {
@@ -1013,17 +1663,20 @@ app.post('/api/payments/paystack/initialize', async (req, res) => {
         },
         body: JSON.stringify({
           email: cleanEmail,
-          amount: plan.amountNgn * 100, // Paystack expects kobo
-          currency: 'NGN',
+          amount: priceSpec.minorUnits, // Server-enforced kobo / cents / pence
+          currency: selectedCurrency,
           reference,
           callback_url: callbackUrl,
-          channels: ['card', 'bank', 'ussd', 'bank_transfer', 'apple_pay'],
+          channels: paystackChannels,
           metadata: {
             planId,
             planName: plan.name,
-            merchant: 'FPL Oracle Analytics Ltd',
+            currency: selectedCurrency,
+            channelPreference: selectedChannel,
+            merchant: 'FPL Oracle',
             custom_fields: [
               { display_name: 'Plan', variable_name: 'plan_name', value: plan.name },
+              { display_name: 'Currency', variable_name: 'currency', value: selectedCurrency },
               { display_name: 'Guarantee', variable_name: 'guarantee', value: '7-Day Money-Back Guarantee' },
             ],
           },
@@ -1054,8 +1707,10 @@ app.post('/api/payments/paystack/initialize', async (req, res) => {
         authorizationUrl: psJson.data.authorization_url,
         planName: plan.name,
         amountNgn: plan.amountNgn,
-        billingTerms: plan.billingTerms,
-        merchantName: 'FPL Oracle Analytics Ltd',
+        displayAmount: priceSpec.displayAmount,
+        currency: selectedCurrency,
+        billingTerms,
+        merchantName: 'FPL Oracle',
       });
       return;
     } catch {
@@ -1113,8 +1768,9 @@ app.post('/api/payments/paystack/verify', async (req, res) => {
       data?: {
         status?: string;
         amount?: number;
+        currency?: string;
         customer?: { email?: string };
-        metadata?: { planId?: 'monthly' | 'season' };
+        metadata?: { planId?: 'monthly' | 'season'; currency?: string };
         channel?: string;
         paid_at?: string;
       };
@@ -1127,6 +1783,13 @@ app.post('/api/payments/paystack/verify', async (req, res) => {
 
     const planId = data.data.metadata?.planId === 'season' ? 'season' : 'monthly';
     const plan = PLANS[planId];
+    const verifiedCurrency = sanitizeCurrency(data.data.currency ?? data.data.metadata?.currency);
+    const expectedSpec = plan.prices[verifiedCurrency];
+    const paidMinor = Number(data.data.amount ?? 0);
+    if (!Number.isFinite(paidMinor) || paidMinor < expectedSpec.minorUnits) {
+      res.status(402).json({ error: 'Verified payment amount does not match the selected plan price.' });
+      return;
+    }
     const channelMap: Record<string, VerifiedReceiptRecord['channel']> = {
       card: 'Card',
       bank_transfer: 'Bank Transfer',
@@ -1140,14 +1803,15 @@ app.post('/api/payments/paystack/verify', async (req, res) => {
       reference,
       planId,
       planName: plan.name,
-      amountNgn: Math.round((data.data.amount ?? plan.amountNgn * 100) / 100),
-      currency: 'NGN',
+      amountNgn: plan.amountNgn,
+      displayAmount: Math.round(paidMinor / 100),
+      currency: verifiedCurrency,
       email: customerEmail,
       channel: channelMap[String(data.data.channel ?? 'card')] ?? 'Card',
-      merchantName: 'FPL Oracle Analytics Ltd',
+      merchantName: 'FPL Oracle',
       paidAt: data.data.paid_at ?? new Date().toISOString(),
       mode: 'live',
-      billingTerms: plan.billingTerms,
+      billingTerms: plan.billingTermsByCurrency[verifiedCurrency],
       ...buildVerifiedAccessLinks(reference, plan.name, customerEmail),
     };
 
@@ -1185,8 +1849,9 @@ app.post('/api/payments/paystack/webhook', (req, res) => {
     data?: {
       reference?: string;
       amount?: number;
+      currency?: string;
       customer?: { email?: string };
-      metadata?: { planId?: 'monthly' | 'season' };
+      metadata?: { planId?: 'monthly' | 'season'; currency?: string };
       paid_at?: string;
     };
   };
@@ -1194,19 +1859,28 @@ app.post('/api/payments/paystack/webhook', (req, res) => {
   if (event.event === 'charge.success' && event.data?.reference) {
     const planId = event.data.metadata?.planId === 'season' ? 'season' : 'monthly';
     const plan = PLANS[planId];
-    verifiedReceipts.set(event.data.reference, {
-      reference: event.data.reference,
-      planId,
-      planName: plan.name,
-      amountNgn: Math.round((event.data.amount ?? plan.amountNgn * 100) / 100),
-      currency: 'NGN',
-      email: event.data.customer?.email ?? 'manager@fploracle.app',
-      channel: 'Card',
-      merchantName: 'FPL Oracle Analytics Ltd',
-      paidAt: event.data.paid_at ?? new Date().toISOString(),
-      mode: 'live',
-      billingTerms: plan.billingTerms,
-    });
+    const verifiedCurrency = sanitizeCurrency(event.data.currency ?? event.data.metadata?.currency);
+    const expectedSpec = plan.prices[verifiedCurrency];
+    const paidMinor = Number(event.data.amount ?? 0);
+    if (Number.isFinite(paidMinor) && paidMinor >= expectedSpec.minorUnits) {
+      const customerEmail = event.data.customer?.email ?? 'manager@fploracle.app';
+      verifiedReceipts.set(event.data.reference, {
+        reference: event.data.reference,
+        planId,
+        planName: plan.name,
+        amountNgn: plan.amountNgn,
+        displayAmount: Math.round(paidMinor / 100),
+        currency: verifiedCurrency,
+        email: customerEmail,
+        channel: 'Card',
+        merchantName: 'FPL Oracle',
+        paidAt: event.data.paid_at ?? new Date().toISOString(),
+        mode: 'live',
+        billingTerms: plan.billingTermsByCurrency[verifiedCurrency],
+        ...buildVerifiedAccessLinks(event.data.reference, plan.name, customerEmail),
+      });
+      upgradeUserByEmail(customerEmail, plan.name);
+    }
   }
 
   res.status(200).json({ received: true });
@@ -1234,27 +1908,43 @@ app.post('/api/payments/restore', async (req, res) => {
       );
       const data = (await verifyRes.json()) as {
         status?: boolean;
-        data?: { status?: string; amount?: number; customer?: { email?: string }; metadata?: { planId?: 'monthly' | 'season' }; paid_at?: string };
+        data?: {
+          status?: string;
+          amount?: number;
+          currency?: string;
+          customer?: { email?: string };
+          metadata?: { planId?: 'monthly' | 'season'; currency?: string };
+          paid_at?: string;
+        };
       };
       if (verifyRes.ok && data.status && data.data?.status === 'success') {
         const planId = data.data.metadata?.planId === 'season' ? 'season' : 'monthly';
         const plan = PLANS[planId];
-        const receipt: VerifiedReceiptRecord = {
-          reference: ref,
-          planId,
-          planName: plan.name,
-          amountNgn: Math.round((data.data.amount ?? plan.amountNgn * 100) / 100),
-          currency: 'NGN',
-          email: data.data.customer?.email ?? 'manager@fploracle.app',
-          channel: 'Card',
-          merchantName: 'FPL Oracle Analytics Ltd',
-          paidAt: data.data.paid_at ?? new Date().toISOString(),
-          mode: 'live',
-          billingTerms: plan.billingTerms,
-        };
-        verifiedReceipts.set(ref, receipt);
-        res.json({ verified: true, receipt });
-        return;
+        const verifiedCurrency = sanitizeCurrency(data.data.currency ?? data.data.metadata?.currency);
+        const expectedSpec = plan.prices[verifiedCurrency];
+        const paidMinor = Number(data.data.amount ?? 0);
+        if (Number.isFinite(paidMinor) && paidMinor >= expectedSpec.minorUnits) {
+          const customerEmail = data.data.customer?.email ?? 'manager@fploracle.app';
+          const receipt: VerifiedReceiptRecord = {
+            reference: ref,
+            planId,
+            planName: plan.name,
+            amountNgn: plan.amountNgn,
+            displayAmount: Math.round(paidMinor / 100),
+            currency: verifiedCurrency,
+            email: customerEmail,
+            channel: 'Card',
+            merchantName: 'FPL Oracle',
+            paidAt: data.data.paid_at ?? new Date().toISOString(),
+            mode: 'live',
+            billingTerms: plan.billingTermsByCurrency[verifiedCurrency],
+            ...buildVerifiedAccessLinks(ref, plan.name, customerEmail),
+          };
+          verifiedReceipts.set(ref, receipt);
+          upgradeUserByEmail(customerEmail, plan.name);
+          res.json({ verified: true, receipt });
+          return;
+        }
       }
     } catch {
       // Fall through to 404
@@ -1500,7 +2190,7 @@ app.post('/api/payments/admin/claims/:claimId/decision', (req, res) => {
       currency: 'NGN',
       email: claim.email,
       channel: 'Direct Bank Transfer',
-      merchantName: 'FPL Oracle Analytics Ltd',
+      merchantName: 'FPL Oracle',
       paidAt: claim.decidedAt,
       mode: process.env.PAYSTACK_SECRET_KEY ? 'live' : 'test',
       billingTerms: plan.billingTerms,
@@ -1845,7 +2535,7 @@ app.post('/api/admin/revenue/log', (req, res) => {
     currency: 'NGN',
     email: cleanEmail,
     channel: 'Direct Bank Transfer',
-    merchantName: 'FPL Oracle Analytics Ltd',
+    merchantName: 'FPL Oracle',
     paidAt,
     mode: 'live',
     billingTerms: plan.billingTerms,

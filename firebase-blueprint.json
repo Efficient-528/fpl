@@ -65,6 +65,23 @@
           "pattern": "^[a-zA-Z0-9_\\-]+$",
           "description": "Optional Paystack transaction reference verified server-side on login."
         },
+        "trialUsed": {
+          "type": "boolean",
+          "description": "Whether the account has already activated its one-time 4-GW free Pro trial."
+        },
+        "trialStartGw": {
+          "type": "integer",
+          "description": "Starting FPL Gameweek (1-38) of the user's 4-GW free trial."
+        },
+        "trialEndGw": {
+          "type": "integer",
+          "description": "Final inclusive FPL Gameweek (1-38) of the user's 4-GW free trial; Pro automatically cancels once nextGw > trialEndGw."
+        },
+        "trialActivatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the one-time 4-GW free trial was activated."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -286,12 +303,73 @@
         "mode",
         "createdAt"
       ]
+    },
+    "SavedProjectedSquad": {
+      "title": "SavedProjectedSquad",
+      "description": "User-saved Next-GW projected squad draft including starting XI order, bench substitutions, captaincy, and manual pitch transfers.",
+      "type": "object",
+      "properties": {
+        "draftId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic draft document ID formatted as gw{gameweek}_{fplManagerId}."
+        },
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the account owner."
+        },
+        "fplManagerId": {
+          "type": "integer",
+          "description": "FPL Manager Entry ID this projected squad draft belongs to."
+        },
+        "gameweek": {
+          "type": "integer",
+          "description": "Target upcoming FPL Gameweek (1-38) for this saved projected squad."
+        },
+        "picks": {
+          "type": "array",
+          "description": "Exact 15-player squad order preserving bench substitutions and Captain/Vice-Captain selections."
+        },
+        "slotOverrides": {
+          "type": "array",
+          "description": "Up to 15 manual pitch transfer overrides applied in Next-GW Projected Points mode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this projected squad draft was first saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this projected squad draft was last updated."
+        }
+      },
+      "required": [
+        "draftId",
+        "userId",
+        "fplManagerId",
+        "gameweek",
+        "picks",
+        "slotOverrides",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Private user account profiles, confirmed FPL team links, and admin-controlled Pro access flags."
+    },
+    "/users/{userId}/savedSquads/{draftId}": {
+      "schema": { "$ref": "#/entities/SavedProjectedSquad" },
+      "description": "Private user-saved Next-GW projected squad drafts preserving manual transfers, bench substitutions, and captain choices."
     },
     "/transferClaims/{claimId}": {
       "schema": { "$ref": "#/entities/TransferClaim" },

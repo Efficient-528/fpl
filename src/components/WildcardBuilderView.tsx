@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Lock,
   Plus,
   RotateCcw,
   Search,
@@ -16,7 +17,13 @@ import type {
   ManagerProfile,
   Position,
 } from '../types/fpl.ts';
-import { formatOneDecimal, getUpcomingFixturesForTeam } from '../utils/fplEngine.ts';
+import {
+  buildOptimalChipDraft,
+  formatPointsRange,
+  formatSignedWhole,
+  formatWhole,
+  getUpcomingFixturesForTeam,
+} from '../utils/fplEngine.ts';
 import { getClubKit } from '../utils/clubColors.ts';
 import { FdrBadge, SetPieceBadges, TeamNewsBadge } from './PlayerBadges.tsx';
 
@@ -25,6 +32,8 @@ interface WildcardBuilderViewProps {
   manager: ManagerProfile;
   playersById: Map<number, FPLPlayer>;
   teamsById: Map<number, FPLTeam>;
+  isPro: boolean;
+  onRequestPro: (featureLabel: string) => void;
 }
 
 const POSITION_QUOTAS: Array<{ pos: Position; elementType: 1 | 2 | 3 | 4; limit: number }> = [
@@ -39,6 +48,8 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
   manager,
   playersById,
   teamsById,
+  isPro,
+  onRequestPro,
 }) => {
   const [chipMode, setChipMode] = useState<'wildcard' | 'freehit'>('wildcard');
   const [draftIds, setDraftIds] = useState<number[]>(() =>
@@ -46,6 +57,7 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
   );
   const [pickerPos, setPickerPos] = useState<Position>('MID');
   const [search, setSearch] = useState('');
+  const [draftNote, setDraftNote] = useState<string | null>(null);
 
   // Total available budget = Team Value + Bank
   const totalBudget = Number((manager.teamValue + manager.bank).toFixed(1));
@@ -114,44 +126,26 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
   const xPtsDiff = draftProj.xPts - currentProj.xPts;
 
   const handleAutoFillOptimal = () => {
-    const selected: FPLPlayer[] = [];
-    const perClub = new Map<number, number>();
-    let budgetLeft = totalBudget;
+    if (!isPro) {
+      onRequestPro('1-Click Wildcard & Free Hit Draft Builder');
+      return;
+    }
 
-    // Reserve minimum realistic floor per unfilled slot so we never run out of funds
-    const minPriceByType: Record<1 | 2 | 3 | 4, number> = { 1: 4.5, 2: 4.3, 3: 5.0, 4: 5.5 };
-    const slotQueue: Array<1 | 2 | 3 | 4> = [3, 4, 3, 2, 3, 4, 2, 1, 2, 3, 2, 4, 3, 2, 1];
-
-    slotQueue.forEach((elType, idx) => {
-      const remainingSlots = slotQueue.slice(idx + 1);
-      const reserve = remainingSlots.reduce((s, t) => s + minPriceByType[t], 0);
-      const maxForSlot = Number((budgetLeft - reserve).toFixed(1));
-      const pickedIds = new Set(selected.map((p) => p.id));
-
-      const pool = bootstrap.players
-        .filter(
-          (p) =>
-            p.elementType === elType &&
-            !pickedIds.has(p.id) &&
-            p.status === 'a' &&
-            (perClub.get(p.teamId) ?? 0) < 3 &&
-            p.price <= maxForSlot
-        )
-        .sort((a, b) => {
-          const scoreA = chipMode === 'freehit' ? a.xPts : a.xPts * 0.7 + a.form * 0.3;
-          const scoreB = chipMode === 'freehit' ? b.xPts : b.xPts * 0.7 + b.form * 0.3;
-          return scoreB - scoreA;
-        });
-
-      const pick = pool[0];
-      if (pick) {
-        selected.push(pick);
-        perClub.set(pick.teamId, (perClub.get(pick.teamId) ?? 0) + 1);
-        budgetLeft = Number((budgetLeft - pick.price).toFixed(1));
-      }
+    const result = buildOptimalChipDraft({
+      mode: chipMode,
+      totalBudget,
+      players: bootstrap.players,
+      fixtures: bootstrap.fixtures,
+      teamsById,
+      nextGw: bootstrap.nextGw,
     });
 
-    setDraftIds(selected.map((p) => p.id));
+    setDraftIds(result.draftIds);
+    setDraftNote(
+      chipMode === 'wildcard'
+        ? `Optimal 5-GW Wildcard built within £${formatWhole(totalBudget)}m — ${result.dgwPlayerCount} DGW-horizon players, ${formatWhole(result.projected5GwXpts)} projected 5-GW xPts, Captain ${result.captainName}.`
+        : `Optimal GW ${bootstrap.nextGw} Free Hit XI built within £${formatWhole(totalBudget)}m — ${result.dgwPlayerCount} DGW starters, ${formatWhole(result.projected1GwXpts)} projected xPts, Captain ${result.captainName}.`
+    );
   };
 
   const handleAddPlayer = (player: FPLPlayer) => {
@@ -225,10 +219,11 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
           <button
             type="button"
             onClick={handleAutoFillOptimal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3.5 py-2 text-xs font-semibold text-slate-950 transition-colors whitespace-nowrap cursor-pointer"
           >
+            {!isPro && <Lock className="h-3.5 w-3.5" />}
             <Sparkles className="h-3.5 w-3.5" />
-            Auto-Fill Optimal 15
+            1-Click Optimal {chipMode === 'wildcard' ? 'Wildcard' : 'Free Hit'}
           </button>
 
           <button
@@ -267,6 +262,19 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
         </div>
       </div>
 
+      {draftNote && (
+        <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
+          <span>{draftNote}</span>
+          <button
+            type="button"
+            onClick={() => setDraftNote(null)}
+            className="ml-3 text-emerald-300 hover:text-white cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Budget & Live vs Current Comparison Strip */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
         <div className="rounded-xl border border-slate-800 bg-[#11192C] p-4">
@@ -276,17 +284,17 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
               remainingBudget < 0 ? 'text-rose-400' : 'text-white'
             }`}
           >
-            £{remainingBudget.toFixed(1)}m
+            £{formatWhole(remainingBudget)}m
           </p>
-          <p className="mt-0.5 text-xs text-slate-400 font-mono">
-            of £{totalBudget.toFixed(1)}m total
+          <p className="mt-0.5 text-xs text-slate-400 font-mono tabular-nums">
+            of £{formatWhole(totalBudget)}m total
           </p>
         </div>
 
         <div className="rounded-xl border border-slate-800 bg-[#11192C] p-4">
           <p className="text-xs text-slate-400">Draft Best XI xPts</p>
           <p className="mt-1 font-mono text-xl font-bold text-sky-400 tabular-nums">
-            {formatOneDecimal(draftProj.xPts)}
+            {formatPointsRange(draftProj.xPts, 'team')}
           </p>
           <p className="mt-0.5 text-xs text-slate-400 truncate">
             (C) {draftProj.captainName}
@@ -296,7 +304,7 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
         <div className="rounded-xl border border-slate-800 bg-[#11192C] p-4">
           <p className="text-xs text-slate-400">Current Squad xPts</p>
           <p className="mt-1 font-mono text-xl font-bold text-slate-300 tabular-nums">
-            {formatOneDecimal(currentProj.xPts)}
+            {formatPointsRange(currentProj.xPts, 'team')}
           </p>
           <p className="mt-0.5 text-xs text-slate-400 truncate">
             (C) {currentProj.captainName}
@@ -310,8 +318,7 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
               xPtsDiff >= 0 ? 'text-emerald-400' : 'text-rose-400'
             }`}
           >
-            {xPtsDiff >= 0 ? '+' : ''}
-            {formatOneDecimal(xPtsDiff)}
+            {formatSignedWhole(xPtsDiff)}
           </p>
           <p className="mt-0.5 text-xs text-slate-400">GW {bootstrap.nextGw} Best XI</p>
         </div>
@@ -379,10 +386,10 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
                         </div>
                         <div className="mt-1.5 flex items-center justify-between text-[11px] font-mono tabular-nums">
                           <span className="text-slate-400">
-                            {team?.shortName} · £{p.price.toFixed(1)}m
+                            {team?.shortName} · £{formatWhole(p.price)}m
                           </span>
                           <span className="font-semibold text-sky-400">
-                            {formatOneDecimal(p.xPts)} xP
+                            {formatPointsRange(p.xPts)} xP
                           </span>
                         </div>
                         {nextFix && (
@@ -474,9 +481,9 @@ export const WildcardBuilderView: React.FC<WildcardBuilderViewProps> = ({
                         </span>
                         <SetPieceBadges player={cand} />
                       </div>
-                      <span className="font-mono text-[11px] text-slate-400">
-                        {team?.shortName} · £{cand.price.toFixed(1)}m ·{' '}
-                        <strong className="text-sky-400">{formatOneDecimal(cand.xPts)} xP</strong>
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                        {team?.shortName} · £{formatWhole(cand.price)}m ·{' '}
+                        <strong className="text-sky-400">{formatPointsRange(cand.xPts)} xP</strong>
                       </span>
                     </div>
                   </div>

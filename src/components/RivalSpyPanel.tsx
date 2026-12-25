@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Crown, Eye, Shield, Swords } from 'lucide-react';
 import type {
   BootstrapPayload,
@@ -6,7 +6,7 @@ import type {
   FPLTeam,
   ManagerProfile,
 } from '../types/fpl.ts';
-import { formatOneDecimal } from '../utils/fplEngine.ts';
+import { formatWhole } from '../utils/fplEngine.ts';
 import { TeamNewsBadge } from './PlayerBadges.tsx';
 
 interface RivalSpyPanelProps {
@@ -16,6 +16,7 @@ interface RivalSpyPanelProps {
   teamsById: Map<number, FPLTeam>;
   userStarterIds: number[];
   userCaptainId: number;
+  initialRivalId?: number | null;
 }
 
 export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
@@ -25,6 +26,7 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
   teamsById,
   userStarterIds,
   userCaptainId,
+  initialRivalId = null,
 }) => {
   const rivalChoices = useMemo(
     () => manager.miniLeague.rivals.filter((r) => r.entryId !== manager.id),
@@ -32,8 +34,14 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
   );
 
   const [selectedRivalId, setSelectedRivalId] = useState<number>(
-    rivalChoices[0]?.entryId ?? 0
+    initialRivalId ?? rivalChoices[0]?.entryId ?? 0
   );
+
+  useEffect(() => {
+    if (initialRivalId && rivalChoices.some((r) => r.entryId === initialRivalId)) {
+      setSelectedRivalId(initialRivalId);
+    }
+  }, [initialRivalId, rivalChoices]);
 
   const rival =
     rivalChoices.find((r) => r.entryId === selectedRivalId) ?? rivalChoices[0] ?? null;
@@ -73,6 +81,11 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
 
     const userDiffXpts = onlyUser.reduce((s, p) => s + p.xPts, 0);
     const rivalDiffXpts = onlyRival.reduce((s, p) => s + p.xPts, 0);
+    const capXptsEdge =
+      userCap && rivalCap && userCap.id !== rivalCap.id
+        ? userCap.xPts - rivalCap.xPts
+        : 0;
+    const projectedNextGwEdge = Math.round(userDiffXpts - rivalDiffXpts + capXptsEdge);
 
     return {
       onlyUser,
@@ -85,6 +98,7 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
       totalLiveSwing,
       userDiffXpts,
       rivalDiffXpts,
+      projectedNextGwEdge,
     };
   }, [rival, userStarterIds, userCaptainId, playersById]);
 
@@ -97,6 +111,7 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
   }
 
   const ptsGap = manager.overallPoints - rival.totalPoints;
+  const overtakeSwingNeeded = ptsGap <= 0 ? Math.abs(ptsGap) + 1 : 0;
 
   return (
     <div className="space-y-5">
@@ -136,21 +151,21 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
         </div>
       </section>
 
-      {/* Head-to-Head Swing Scoreboard */}
+      {/* Head-to-Head Swing & Overtake Calculator */}
       <section className="rounded-xl border border-slate-800 bg-gradient-to-r from-[#0F1B2E] via-[#11192C] to-[#1A1324] p-5">
         <div className="grid grid-cols-1 md:grid-cols-3 items-center gap-4 text-center">
           <div>
-            <p className="text-xs text-emerald-300 font-semibold">YOUR SQUAD</p>
+            <p className="text-xs text-emerald-300 font-semibold">Your Squad</p>
             <p className="mt-1 font-display text-lg font-bold text-white">{manager.teamName}</p>
             <p className="font-mono text-xs text-slate-400 tabular-nums">
-              {manager.overallPoints.toLocaleString()} pts · Diff xPts {formatOneDecimal(comparison.userDiffXpts)}
+              {manager.overallPoints.toLocaleString()} pts · Diff xPts {formatWhole(comparison.userDiffXpts)}
             </p>
           </div>
 
           <div className="flex flex-col items-center justify-center rounded-xl border border-slate-700/80 bg-slate-950/80 px-4 py-3">
             <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
               <Swords className="h-3.5 w-3.5 text-sky-400" />
-              GW {bootstrap.currentGw} H2H Swing
+              GW {bootstrap.currentGw} Live Swing
             </div>
             <p
               className={`mt-1 font-mono text-2xl font-extrabold tabular-nums ${
@@ -158,18 +173,35 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
               }`}
             >
               {comparison.totalLiveSwing >= 0 ? '+' : ''}
-              {comparison.totalLiveSwing} pts
+              {Math.round(comparison.totalLiveSwing)} pts
+            </p>
+            <p
+              className={`mt-1 text-xs font-mono font-semibold tabular-nums ${
+                overtakeSwingNeeded > 0 ? 'text-amber-300' : 'text-emerald-400'
+              }`}
+            >
+              {overtakeSwingNeeded > 0
+                ? `Need +${overtakeSwingNeeded} net pts to overtake`
+                : `Lead protected by +${ptsGap} pts`}
             </p>
             <p className="mt-0.5 text-[11px] font-mono text-slate-400 tabular-nums">
-              Overall gap: {ptsGap >= 0 ? `+${ptsGap} ahead` : `${ptsGap} behind`}
+              GW {bootstrap.nextGw} Projected Edge:{' '}
+              <span
+                className={
+                  comparison.projectedNextGwEdge >= 0 ? 'text-sky-300 font-semibold' : 'text-rose-300 font-semibold'
+                }
+              >
+                {comparison.projectedNextGwEdge >= 0 ? '+' : ''}
+                {comparison.projectedNextGwEdge} xP
+              </span>
             </p>
           </div>
 
           <div>
-            <p className="text-xs text-rose-300 font-semibold">RIVAL (#{rival.rank})</p>
+            <p className="text-xs text-rose-300 font-semibold">Rival (#{rival.rank})</p>
             <p className="mt-1 font-display text-lg font-bold text-white">{rival.teamName}</p>
             <p className="font-mono text-xs text-slate-400 tabular-nums">
-              {rival.totalPoints.toLocaleString()} pts · Diff xPts {formatOneDecimal(comparison.rivalDiffXpts)}
+              {rival.totalPoints.toLocaleString()} pts · Diff xPts {formatWhole(comparison.rivalDiffXpts)}
             </p>
           </div>
         </div>
@@ -185,11 +217,14 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
             <Crown className="h-3.5 w-3.5 text-rose-400" />
             Rival (C): <strong className="text-white">{comparison.rivalCap?.webName ?? '—'}</strong>
             {rival.activeChip === '3xc' && (
-              <span className="rounded bg-rose-500/20 border border-rose-500/40 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
-                3xC
-              </span>
+              <span className="font-mono text-[11px] font-bold text-rose-300">· 3xC</span>
             )}
           </span>
+          {comparison.userCap && comparison.rivalCap && comparison.userCap.id !== comparison.rivalCap.id && (
+            <span className="text-amber-300 font-medium">
+              Split Captaincy Swing Active
+            </span>
+          )}
         </div>
       </section>
 
@@ -220,7 +255,7 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center gap-3 font-mono tabular-nums">
-                    <span className="text-sky-400">{formatOneDecimal(p.xPts)} xP</span>
+                    <span className="text-sky-400">{formatWhole(p.xPts)} xP</span>
                     <span className="font-bold text-emerald-400">
                       {p.livePoints + p.provisionalBonus} pts
                     </span>
@@ -256,7 +291,7 @@ export const RivalSpyPanel: React.FC<RivalSpyPanelProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center gap-3 font-mono tabular-nums">
-                    <span className="text-sky-400">{formatOneDecimal(p.xPts)} xP</span>
+                    <span className="text-sky-400">{formatWhole(p.xPts)} xP</span>
                     <span className="font-bold text-rose-300">
                       {p.livePoints + p.provisionalBonus} pts
                     </span>

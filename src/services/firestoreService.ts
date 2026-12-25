@@ -1,6 +1,7 @@
 import type { User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -17,10 +18,11 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
+  auth,
+  BOOTSTRAP_ADMIN_EMAILS,
   db,
   handleFirestoreError,
   OperationType,
-  PRIMARY_ADMIN_EMAIL,
 } from '../firebase.ts';
 import type {
   AdminRevenueSummary,
@@ -30,6 +32,10 @@ import type {
   ManagerProfile,
   PaymentReceipt,
   PlanId,
+  Position,
+  SavedProjectedSquad,
+  SavedSlotOverride,
+  SquadPick,
 } from '../types/fpl.ts';
 
 function toIsoString(val: unknown): string {
@@ -73,6 +79,10 @@ function mapDocToAuthUser(docId: string, data: Record<string, unknown>): AuthUse
     fplManagerName: typeof data.fplManagerName === 'string' ? data.fplManagerName : null,
     isPro: Boolean(data.isPro),
     proPlanName: typeof data.proPlanName === 'string' ? data.proPlanName : null,
+    trialUsed: Boolean(data.trialUsed),
+    trialStartGw: typeof data.trialStartGw === 'number' ? data.trialStartGw : null,
+    trialEndGw: typeof data.trialEndGw === 'number' ? data.trialEndGw : null,
+    trialActivatedAt: data.trialActivatedAt ? toIsoString(data.trialActivatedAt) : null,
     createdAt: toIsoString(data.createdAt),
   };
 }
@@ -106,7 +116,10 @@ function mapDocToClaim(docId: string, data: Record<string, unknown>): DirectTran
   };
 }
 
-export async function ensureUserProfile(fbUser: User): Promise<AuthUser> {
+export async function ensureUserProfile(
+  fbUser: User,
+  explicitFullName?: string
+): Promise<AuthUser> {
   const uid = fbUser.uid;
   const userRef = doc(db, 'users', uid);
   const path = `users/${uid}`;
@@ -114,32 +127,43 @@ export async function ensureUserProfile(fbUser: User): Promise<AuthUser> {
   try {
     const snap = await getDoc(userRef);
     const emailLower = (fbUser.email ?? '').trim().toLowerCase();
-    const isBootstrapAdmin =
-      emailLower === PRIMARY_ADMIN_EMAIL && fbUser.emailVerified === true;
+    const isBootstrapAdmin = BOOTSTRAP_ADMIN_EMAILS.includes(emailLower);
+    const preferredName = (explicitFullName ?? fbUser.displayName ?? '').trim().slice(0, 100);
 
     if (snap.exists()) {
       const existingData = snap.data() as Record<string, unknown>;
-      // Ensure bootstrapped admin email is always promoted to admin role if needed
+      const updates: Record<string, unknown> = {};
+
       if (isBootstrapAdmin && existingData.role !== 'admin') {
-        await updateDoc(userRef, {
-          role: 'admin',
-          isPro: true,
-          proPlanName: 'Admin Full Access',
-          updatedAt: serverTimestamp(),
-        });
+        updates.role = 'admin';
+        updates.isPro = true;
+        updates.proPlanName = 'Admin Full Access';
+      }
+
+      if (
+        preferredName.length >= 2 &&
+        existingData.fullName !== preferredName &&
+        (existingData.fullName === 'FPL Manager' ||
+          existingData.fullName === emailLower.split('@')[0] ||
+          Boolean(explicitFullName))
+      ) {
+        updates.fullName = preferredName;
+      }
+
+      if (Object.keys(updates).length > 0) {
+        updates.updatedAt = serverTimestamp();
+        await updateDoc(userRef, updates);
         return mapDocToAuthUser(uid, {
           ...existingData,
-          role: 'admin',
-          isPro: true,
-          proPlanName: 'Admin Full Access',
+          ...updates,
         });
       }
+
       return mapDocToAuthUser(uid, existingData);
     }
 
-    const displayName = (fbUser.displayName ?? emailLower.split('@')[0] ?? 'FPL Manager')
-      .trim()
-      .slice(0, 100);
+    const fallbackPrefix = emailLower.split('@')[0] ?? 'FPL Manager';
+    const displayName = (preferredName || fallbackPrefix).trim().slice(0, 100);
     const safeName = displayName.length >= 2 ? displayName : 'FPL Manager';
 
     const payload = {
@@ -154,6 +178,10 @@ export async function ensureUserProfile(fbUser: User): Promise<AuthUser> {
       proPlanName: isBootstrapAdmin ? 'Admin Full Access' : null,
       proReceiptRef: null,
       paystackReference: null,
+      trialUsed: false,
+      trialStartGw: null,
+      trialEndGw: null,
+      trialActivatedAt: null,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -165,6 +193,42 @@ export async function ensureUserProfile(fbUser: User): Promise<AuthUser> {
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function activateFourGwFreeTrial(
+  uid: string,
+  nextGw: number
+): Promise<{ startGw: number; endGw: number }> {
+  const safeStartGw = Math.max(1, Math.min(38, Math.round(nextGw)));
+  const safeEndGw = Math.min(38, safeStartGw + 3);
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      trialUsed: true,
+      trialStartGw: safeStartGw,
+      trialEndGw: safeEndGw,
+      trialActivatedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { startGw: safeStartGw, endGw: safeEndGw };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function resetOwnTrialForAdminTest(uid: string): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, 'users', uid), {
+      trialUsed: false,
+      trialStartGw: null,
+      trialEndGw: null,
+      trialActivatedAt: null,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -192,14 +256,21 @@ export function subscribeUserProfile(
 
 export async function saveConfirmedFplTeam(uid: string, profile: ManagerProfile): Promise<void> {
   const path = `users/${uid}`;
+  const updatePayload = {
+    fplManagerId: Math.round(profile.id),
+    fplTeamName: profile.teamName.trim().slice(0, 100),
+    fplManagerName: profile.managerName.trim().slice(0, 100),
+    updatedAt: serverTimestamp(),
+  };
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      fplManagerId: Math.round(profile.id),
-      fplTeamName: profile.teamName.trim().slice(0, 100),
-      fplManagerName: profile.managerName.trim().slice(0, 100),
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'users', uid), updatePayload);
   } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    if ((msg.includes('No document to update') || msg.includes('not-found')) && auth.currentUser?.uid === uid) {
+      await ensureUserProfile(auth.currentUser);
+      await updateDoc(doc(db, 'users', uid), updatePayload);
+      return;
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
@@ -618,5 +689,266 @@ export async function adminUpdateUserFplId(
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteOwnUserProfile(uid: string): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function adminDeleteUserAccount(targetUserId: string): Promise<void> {
+  const path = `users/${targetUserId}`;
+  try {
+    await deleteDoc(doc(db, 'users', targetUserId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function adminSetUserRole(
+  targetUserId: string,
+  nextRole: 'admin' | 'manager'
+): Promise<void> {
+  const path = `users/${targetUserId}`;
+  try {
+    await updateDoc(doc(db, 'users', targetUserId), {
+      role: nextRole,
+      ...(nextRole === 'manager'
+        ? { isPro: false, proPlanName: null, proReceiptRef: null }
+        : { isPro: true, proPlanName: 'Admin Full Access' }),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SAVED NEXT-GW PROJECTED SQUAD DRAFTS (/users/{uid}/savedSquads/{draftId})
+// ---------------------------------------------------------------------------
+const VALID_POSITIONS: ReadonlySet<Position> = new Set(['GKP', 'DEF', 'MID', 'FWD']);
+
+export function buildSavedSquadDraftId(gameweek: number, fplManagerId: number): string {
+  const gw = Math.max(1, Math.min(38, Math.round(gameweek)));
+  const mgr = Math.max(1, Math.min(99999999, Math.round(fplManagerId)));
+  return sanitizeId(`gw${gw}_${mgr}`, 64);
+}
+
+function getLocalDraftKey(uid: string, fplManagerId: number, gameweek: number): string {
+  return `fpl_oracle_saved_squad_v1_${sanitizeId(uid, 64)}_${buildSavedSquadDraftId(gameweek, fplManagerId)}`;
+}
+
+function sanitizePicksForStorage(picks: SquadPick[]): SquadPick[] {
+  return picks.slice(0, 15).map((p, idx) => ({
+    playerId: Math.max(1, Math.round(Number(p.playerId) || 1)),
+    position: Math.max(1, Math.min(15, Math.round(Number(p.position) || idx + 1))),
+    multiplier: Math.max(0, Math.min(3, Math.round(Number(p.multiplier) || 0))) as 0 | 1 | 2 | 3,
+    isCaptain: Boolean(p.isCaptain),
+    isViceCaptain: Boolean(p.isViceCaptain),
+  }));
+}
+
+function sanitizeOverridesForStorage(overrides: SavedSlotOverride[]): SavedSlotOverride[] {
+  return overrides.slice(0, 15).map((o) => {
+    const rawEl = Math.round(Number(o.requiredElementType) || 3);
+    const elType = (rawEl >= 1 && rawEl <= 4 ? rawEl : 3) as 1 | 2 | 3 | 4;
+    const posLabel: Position = VALID_POSITIONS.has(o.positionLabel)
+      ? o.positionLabel
+      : elType === 1
+      ? 'GKP'
+      : elType === 2
+      ? 'DEF'
+      : elType === 4
+      ? 'FWD'
+      : 'MID';
+    return {
+      slotPosition: Math.max(1, Math.min(15, Math.round(Number(o.slotPosition) || 1))),
+      originalPlayerId: Math.max(1, Math.round(Number(o.originalPlayerId) || 1)),
+      replacementPlayerId:
+        o.replacementPlayerId === null || o.replacementPlayerId === undefined
+          ? null
+          : Math.max(1, Math.round(Number(o.replacementPlayerId))),
+      requiredElementType: elType,
+      positionLabel: posLabel,
+    };
+  });
+}
+
+function parseSavedProjectedSquad(
+  raw: Record<string, unknown>,
+  fallbackDraftId: string,
+  fallbackUid: string
+): SavedProjectedSquad | null {
+  if (!Array.isArray(raw.picks) || raw.picks.length !== 15) return null;
+  const picks = sanitizePicksForStorage(raw.picks as SquadPick[]);
+  const slotOverrides = Array.isArray(raw.slotOverrides)
+    ? sanitizeOverridesForStorage(raw.slotOverrides as SavedSlotOverride[])
+    : [];
+  const fplManagerId = Number(raw.fplManagerId);
+  const gameweek = Number(raw.gameweek);
+  if (!Number.isFinite(fplManagerId) || fplManagerId <= 0 || !Number.isFinite(gameweek)) {
+    return null;
+  }
+  return {
+    draftId: typeof raw.draftId === 'string' ? raw.draftId : fallbackDraftId,
+    userId: typeof raw.userId === 'string' ? raw.userId : fallbackUid,
+    fplManagerId: Math.round(fplManagerId),
+    gameweek: Math.round(gameweek),
+    picks,
+    slotOverrides,
+    updatedAt: toIsoString(raw.updatedAt),
+  };
+}
+
+export function loadLocalSavedProjectedSquad(
+  uid: string,
+  fplManagerId: number,
+  gameweek: number
+): SavedProjectedSquad | null {
+  try {
+    const raw = window.localStorage.getItem(getLocalDraftKey(uid, fplManagerId, gameweek));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return parseSavedProjectedSquad(parsed, buildSavedSquadDraftId(gameweek, fplManagerId), uid);
+  } catch {
+    return null;
+  }
+}
+
+function saveLocalSavedProjectedSquad(draft: SavedProjectedSquad): void {
+  try {
+    window.localStorage.setItem(
+      getLocalDraftKey(draft.userId, draft.fplManagerId, draft.gameweek),
+      JSON.stringify(draft)
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function deleteLocalSavedProjectedSquad(uid: string, fplManagerId: number, gameweek: number): void {
+  try {
+    window.localStorage.removeItem(getLocalDraftKey(uid, fplManagerId, gameweek));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export async function loadSavedProjectedSquad(
+  uid: string,
+  fplManagerId: number,
+  gameweek: number
+): Promise<SavedProjectedSquad | null> {
+  const cleanUid = sanitizeId(uid, 128);
+  const draftId = buildSavedSquadDraftId(gameweek, fplManagerId);
+  if (!cleanUid || !draftId) return null;
+
+  const localCached = loadLocalSavedProjectedSquad(cleanUid, fplManagerId, gameweek);
+  const path = `users/${cleanUid}/savedSquads/${draftId}`;
+
+  try {
+    const snap = await getDoc(doc(db, 'users', cleanUid, 'savedSquads', draftId));
+    if (!snap.exists()) {
+      return localCached;
+    }
+    const parsed = parseSavedProjectedSquad(
+      snap.data() as Record<string, unknown>,
+      draftId,
+      cleanUid
+    );
+    if (parsed) {
+      saveLocalSavedProjectedSquad(parsed);
+      return parsed;
+    }
+    return localCached;
+  } catch (error) {
+    // Gracefully fall back to local cache if offline; surface permission issues for debugging
+    if (localCached) return localCached;
+    console.warn(`Could not load saved squad from ${path}:`, error);
+    return null;
+  }
+}
+
+export async function saveProjectedSquad(params: {
+  uid: string;
+  fplManagerId: number;
+  gameweek: number;
+  picks: SquadPick[];
+  slotOverrides: SavedSlotOverride[];
+}): Promise<SavedProjectedSquad> {
+  const cleanUid = sanitizeId(params.uid, 128);
+  const safeGw = Math.max(1, Math.min(38, Math.round(params.gameweek)));
+  const safeMgrId = Math.max(1, Math.min(99999999, Math.round(params.fplManagerId)));
+  const draftId = buildSavedSquadDraftId(safeGw, safeMgrId);
+  const cleanPicks = sanitizePicksForStorage(params.picks);
+  const cleanOverrides = sanitizeOverridesForStorage(params.slotOverrides);
+
+  if (cleanPicks.length !== 15) {
+    throw new Error('A complete 15-player squad is required before saving.');
+  }
+
+  const nowIso = new Date().toISOString();
+  const savedResult: SavedProjectedSquad = {
+    draftId,
+    userId: cleanUid,
+    fplManagerId: safeMgrId,
+    gameweek: safeGw,
+    picks: cleanPicks,
+    slotOverrides: cleanOverrides,
+    updatedAt: nowIso,
+  };
+
+  // Persist locally immediately for instant reload & offline resilience
+  saveLocalSavedProjectedSquad(savedResult);
+
+  const draftRef = doc(db, 'users', cleanUid, 'savedSquads', draftId);
+  const path = `users/${cleanUid}/savedSquads/${draftId}`;
+
+  try {
+    const existingSnap = await getDoc(draftRef);
+    if (existingSnap.exists()) {
+      await updateDoc(draftRef, {
+        picks: cleanPicks,
+        slotOverrides: cleanOverrides,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(draftRef, {
+        draftId,
+        userId: cleanUid,
+        fplManagerId: safeMgrId,
+        gameweek: safeGw,
+        picks: cleanPicks,
+        slotOverrides: cleanOverrides,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    return savedResult;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteSavedProjectedSquad(
+  uid: string,
+  fplManagerId: number,
+  gameweek: number
+): Promise<void> {
+  const cleanUid = sanitizeId(uid, 128);
+  const draftId = buildSavedSquadDraftId(gameweek, fplManagerId);
+  deleteLocalSavedProjectedSquad(cleanUid, fplManagerId, gameweek);
+
+  if (!cleanUid || !draftId) return;
+  const path = `users/${cleanUid}/savedSquads/${draftId}`;
+  try {
+    await deleteDoc(doc(db, 'users', cleanUid, 'savedSquads', draftId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }

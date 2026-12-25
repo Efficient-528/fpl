@@ -3,19 +3,27 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Check,
+  Copy,
+  Eye,
   Loader2,
+  Share2,
   ShieldCheck,
   Trophy,
 } from 'lucide-react';
 import type { BootstrapPayload, FPLPlayer, FPLTeam, ManagerProfile } from '../types/fpl.ts';
 import { computeMiniLeagueEO, evaluateLiveAutoSubs } from '../utils/fplEngine.ts';
+import { buildMiniLeagueInviteWhatsAppUrl } from '../utils/shareCard.ts';
 import { RivalSpyPanel } from './RivalSpyPanel.tsx';
+import { LeagueStrategyPanel } from './LeagueStrategyPanel.tsx';
 
 interface MiniLeaguesViewProps {
   bootstrap: BootstrapPayload;
   manager: ManagerProfile;
   playersById: Map<number, FPLPlayer>;
   teamsById: Map<number, FPLTeam>;
+  isPro: boolean;
+  onRequestPro: (featureLabel: string) => void;
   onSelectLeague: (leagueId: number) => Promise<void>;
   loadingLeague?: boolean;
   leagueError?: string | null;
@@ -26,12 +34,16 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
   manager,
   playersById,
   teamsById,
+  isPro,
+  onRequestPro,
   onSelectLeague,
   loadingLeague = false,
   leagueError = null,
 }) => {
-  const [leagueTab, setLeagueTab] = useState<'standings' | 'spy'>('standings');
+  const [leagueTab, setLeagueTab] = useState<'standings' | 'strategy' | 'spy'>('standings');
+  const [spyTargetRivalId, setSpyTargetRivalId] = useState<number | null>(null);
   const [showPublicQuickButtons, setShowPublicQuickButtons] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
 
   const allLeagues = useMemo(() => {
     if (Array.isArray(manager.leagues) && manager.leagues.length > 0) {
@@ -111,7 +123,7 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
           </p>
         </div>
 
-        <div className="inline-flex items-center rounded-lg border border-slate-800 bg-slate-950/90 p-1 self-start">
+        <div className="inline-flex flex-wrap items-center rounded-lg border border-slate-800 bg-slate-950/90 p-1 self-start">
           <button
             type="button"
             onClick={() => setLeagueTab('standings')}
@@ -122,6 +134,17 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
             }`}
           >
             Standings &amp; EO
+          </button>
+          <button
+            type="button"
+            onClick={() => setLeagueTab('strategy')}
+            className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              leagueTab === 'strategy'
+                ? 'bg-emerald-500 text-slate-950 font-semibold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Catch &amp; Defend {!isPro ? '(Pro)' : ''}
           </button>
           <button
             type="button"
@@ -280,6 +303,58 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
             )}
           </div>
         )}
+
+        {/* Built-in Mini-League Share & Referral Bar */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-t border-slate-800/80 pt-3">
+          <div className="text-xs text-slate-400">
+            <span className="font-medium text-slate-200">
+              Challenge your {manager.miniLeague.name} group
+            </span>{' '}
+            — share live EO, Rival Spy &amp; GW {bootstrap.nextGw} captaincy radar with your league chat.
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <a
+              href={buildMiniLeagueInviteWhatsAppUrl({
+                leagueName: manager.miniLeague.name,
+                teamName: manager.teamName,
+                nextGw: bootstrap.nextGw,
+                userRank:
+                  sortedRivals.find((r) => r.entryId === manager.id)?.rank ?? undefined,
+              })}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors whitespace-nowrap"
+            >
+              <Share2 className="h-3.5 w-3.5" />
+              Share to League WhatsApp
+            </a>
+            <button
+              type="button"
+              onClick={() => {
+                const shareUrl =
+                  typeof window !== 'undefined' && window.location?.origin
+                    ? window.location.origin
+                    : 'https://fploracle.app';
+                navigator.clipboard?.writeText(shareUrl).catch(() => {});
+                setLinkCopied(true);
+                setTimeout(() => setLinkCopied(false), 2000);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+            >
+              {linkCopied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  Link Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5 text-slate-400" />
+                  Copy App Link
+                </>
+              )}
+            </button>
+          </div>
+        </div>
       </section>
 
       {leagueTab === 'spy' ? (
@@ -290,6 +365,18 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
           teamsById={teamsById}
           userStarterIds={userStarterIds}
           userCaptainId={userCaptainId}
+          initialRivalId={spyTargetRivalId}
+        />
+      ) : leagueTab === 'strategy' ? (
+        <LeagueStrategyPanel
+          bootstrap={bootstrap}
+          manager={manager}
+          playersById={playersById}
+          teamsById={teamsById}
+          userStarterIds={userStarterIds}
+          userCaptainId={userCaptainId}
+          isPro={isPro}
+          onRequestPro={onRequestPro}
         />
       ) : (
         <>
@@ -332,8 +419,8 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
                       </span>
                     </div>
                     <div className="flex items-center gap-2 font-mono tabular-nums">
-                      <span className="text-rose-300 font-bold">{item.leagueEO.toFixed(1)}% EO</span>
-                      <span className="text-slate-400">({item.netExposure.toFixed(1)}%)</span>
+                      <span className="text-rose-300 font-bold">{Math.round(item.leagueEO)}% EO</span>
+                      <span className="text-slate-400">({Math.round(item.netExposure)}%)</span>
                     </div>
                   </div>
                 );
@@ -373,8 +460,8 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
                     )}
                   </div>
                   <div className="flex items-center gap-2 font-mono tabular-nums">
-                    <span className="text-slate-300">{item.leagueEO.toFixed(1)}% EO</span>
-                    <span className="font-bold text-emerald-400">+{item.netExposure.toFixed(1)}%</span>
+                    <span className="text-slate-300">{Math.round(item.leagueEO)}% EO</span>
+                    <span className="font-bold text-emerald-400">+{Math.round(item.netExposure)}%</span>
                   </div>
                 </div>
               );
@@ -407,6 +494,7 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
                 <th className="px-3 py-3 text-right font-medium">GW {bootstrap.currentGw}</th>
                 <th className="px-3 py-3 text-right font-medium">Total</th>
                 <th className="px-3 py-3 text-right font-medium">Gap to 1st</th>
+                <th className="px-3 py-3 text-right font-medium">H2H</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
@@ -459,6 +547,23 @@ export const MiniLeaguesView: React.FC<MiniLeaguesViewProps> = ({
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono text-xs text-slate-400 tabular-nums">
                       {gap === 0 ? 'Leader' : `${gap} pts`}
+                    </td>
+                    <td className="px-3 py-2.5 text-right">
+                      {isUser ? (
+                        <span className="text-xs text-slate-600">—</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSpyTargetRivalId(rival.entryId);
+                            setLeagueTab('spy');
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/80 hover:border-sky-500/50 hover:text-sky-300 px-2.5 py-1 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Eye className="h-3 w-3" />
+                          Spy
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );

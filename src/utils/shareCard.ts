@@ -1,6 +1,6 @@
 import type { FPLPlayer, FPLTeam, ManagerProfile } from '../types/fpl.ts';
 import type { ChipAdvisorResult, ChipKey } from './fplEngine.ts';
-import { formatOneDecimal } from './fplEngine.ts';
+import { formatPointsRange, formatWhole as formatOneDecimal } from './fplEngine.ts';
 
 function drawRoundedRect(
   ctx: CanvasRenderingContext2D,
@@ -250,12 +250,14 @@ export function buildSquadWhatsAppUrl(params: {
     .filter(Boolean)
     .join(', ');
 
+  const appUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const capTeam = capPlayer ? teamsById.get(capPlayer.teamId)?.shortName ?? '' : '';
   const text = [
     `*${manager.teamName}* — GW ${nextGw} Lineup (FPL Oracle)`,
-    `Overall Rank: #${manager.overallRank.toLocaleString()} · Projected: ${formatOneDecimal(projectedXI)} xPts`,
+    `Overall Rank: #${manager.overallRank.toLocaleString()} · Projected: ${formatPointsRange(projectedXI, 'team')} xPts`,
     capPlayer ? `Captain: ${capPlayer.webName} (${capTeam}) · VC: ${vcPlayer?.webName ?? '—'}` : '',
     `XI: ${xiLine}`,
+    appUrl ? `Check your own GW ${nextGw} squad & rank threats: ${appUrl}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -269,6 +271,7 @@ export function buildChipPlanWhatsAppUrl(params: {
   availableChips: Record<ChipKey, boolean>;
 }): string {
   const { manager, advisor, availableChips } = params;
+  const appUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const remainingLines = advisor.chips
     .filter((c) => availableChips[c.key])
     .map(
@@ -280,7 +283,30 @@ export function buildChipPlanWhatsAppUrl(params: {
     `*${manager.teamName}* — FPL Oracle Chip Roadmap`,
     `GW ${advisor.horizonStartGw} Verdict: ${advisor.nextGwAction}`,
     ...remainingLines,
-  ].join('\n');
+    appUrl ? `Plan your chips & transfers free: ${appUrl}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return `https://wa.me/?text=${encodeURIComponent(text)}`;
+}
+
+export function buildMiniLeagueInviteWhatsAppUrl(params: {
+  leagueName: string;
+  teamName: string;
+  nextGw: number;
+  userRank?: number;
+}): string {
+  const { leagueName, teamName, nextGw, userRank } = params;
+  const appUrl = typeof window !== 'undefined' ? window.location.origin : '';
+  const rankPhrase = userRank && userRank > 0 ? `${teamName} is sitting #${userRank}` : `${teamName} is ready`;
+  const text = [
+    `GW ${nextGw} deadline check for *${leagueName}*!`,
+    `${rankPhrase} — check live Effective Ownership, price drops, and Catch & Defend mini-league plays on FPL Oracle:`,
+    appUrl,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   return `https://wa.me/?text=${encodeURIComponent(text)}`;
 }

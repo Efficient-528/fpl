@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Check,
   CheckCircle2,
+  Clapperboard,
   Clock,
   Copy,
   Crown,
@@ -11,12 +12,15 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Trash2,
   Users,
   Wallet,
   XCircle,
 } from 'lucide-react';
 import {
   adminDecideTransferClaim,
+  adminDeleteUserAccount,
+  adminSetUserRole,
   adminToggleUserPro,
   adminUpdateUserFplId,
   computeAdminRevenueSummary,
@@ -31,17 +35,28 @@ import type {
   PaymentConfigResponse,
   PlanId,
 } from '../types/fpl.ts';
+import { PromoReelStudio } from './PromoReelStudio.tsx';
+
+export type AdminSection = 'transfers' | 'users' | 'credits' | 'promo';
 
 interface AdminPanelViewProps {
   currentUser: AuthUser;
+  initialSection?: AdminSection;
 }
 
 function formatNaira(amount: number): string {
   return `₦${Math.max(0, Math.round(amount)).toLocaleString('en-NG')}`;
 }
 
-export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) => {
-  const [section, setSection] = useState<'transfers' | 'users' | 'credits'>('transfers');
+export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
+  currentUser,
+  initialSection = 'transfers',
+}) => {
+  const [section, setSection] = useState<AdminSection>(initialSection);
+
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [claims, setClaims] = useState<Array<DirectTransferClaim & { userId: string }>>([]);
   const [payments, setPayments] = useState<AdminRevenueTransaction[]>([]);
@@ -59,6 +74,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
   // Action states
   const [busyClaimId, setBusyClaimId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [grantPlanByUser, setGrantPlanByUser] = useState<Record<string, PlanId>>({});
   const [editingFplId, setEditingFplId] = useState<Record<string, string>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -241,6 +257,37 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
     }
   };
 
+  const handleDeleteUser = async (target: AuthUser) => {
+    if (target.id === currentUser.id) return;
+    setBusyUserId(target.id);
+    setFeedback(null);
+    try {
+      await adminDeleteUserAccount(target.id);
+      setConfirmDeleteUserId(null);
+      await loadAll();
+      setFeedback(`Deleted ${target.email} from FPL Oracle user database.`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to delete user account.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleDemoteAdmin = async (target: AuthUser) => {
+    if (target.id === currentUser.id) return;
+    setBusyUserId(target.id);
+    setFeedback(null);
+    try {
+      await adminSetUserRole(target.id, 'manager');
+      await loadAll();
+      setFeedback(`Removed Admin access from ${target.email}. They are now a standard manager account.`);
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Unable to remove admin access.');
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
   const copyScript = (id: string, text: string) => {
     navigator.clipboard?.writeText(text).catch(() => {});
     setCopiedId(id);
@@ -349,6 +396,18 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
               <Wallet className="h-3.5 w-3.5" />
               All Credits ({revenue.totalTransactions})
             </button>
+            <button
+              type="button"
+              onClick={() => setSection('promo')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                section === 'promo'
+                  ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-inset ring-emerald-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Clapperboard className="h-3.5 w-3.5" />
+              Promo Reel Maker
+            </button>
           </div>
 
           <button
@@ -363,7 +422,10 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
         </div>
       </div>
 
+      {section === 'promo' && <PromoReelStudio />}
+
       {/* BLACK NAIRA BALANCE BOX (With Privacy Eye Toggle & Live Pro User Breakdown) */}
+      {section !== 'promo' && (
       <section className="rounded-2xl border border-slate-800 bg-[#050811] p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
           <div className="space-y-1.5">
@@ -450,6 +512,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
           </div>
         </div>
       </section>
+      )}
 
       {feedback && (
         <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/30 px-4 py-2.5 text-xs text-emerald-200">
@@ -745,6 +808,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
                             </div>
                           )}
                         </div>
+                      ) : u.trialUsed && u.trialStartGw && u.trialEndGw ? (
+                        <div className="space-y-0.5">
+                          <span className="inline-flex items-center gap-1 font-medium text-sky-300">
+                            <Clock className="h-3.5 w-3.5" />
+                            4-GW Trial
+                          </span>
+                          <div className="font-mono text-[11px] text-slate-400">
+                            GW {u.trialStartGw}–{u.trialEndGw}
+                          </div>
+                        </div>
                       ) : (
                         <span className="text-slate-400">Free Tier</span>
                       )}
@@ -774,6 +847,17 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
                             Save ID
                           </button>
                         </div>
+
+                        {u.role === 'admin' && u.id !== currentUser.id && (
+                          <button
+                            type="button"
+                            disabled={busyUserId === u.id}
+                            onClick={() => handleDemoteAdmin(u)}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-950/30 hover:bg-amber-900/40 px-2.5 py-1 text-[11px] font-semibold text-amber-300 disabled:opacity-50 cursor-pointer"
+                          >
+                            Remove Admin
+                          </button>
+                        )}
 
                         {u.role !== 'admin' && (
                           <div className="flex items-center gap-1.5">
@@ -806,6 +890,39 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({ currentUser }) =
                               {u.isPro ? 'Revoke Pro' : 'Grant Pro'}
                             </button>
                           </div>
+                        )}
+
+                        {u.id !== currentUser.id && (
+                          confirmDeleteUserId === u.id ? (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busyUserId === u.id}
+                                onClick={() => handleDeleteUser(u)}
+                                className="inline-flex items-center gap-1 rounded bg-rose-600 hover:bg-rose-500 px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50 cursor-pointer"
+                              >
+                                {busyUserId === u.id ? 'Deleting...' : 'Confirm Delete'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteUserId(null)}
+                                className="rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2 py-1 text-[11px] text-slate-300 cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyUserId === u.id}
+                              onClick={() => setConfirmDeleteUserId(u.id)}
+                              title={`Delete ${u.email}`}
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/35 bg-rose-950/25 hover:bg-rose-900/40 px-2 py-1 text-[11px] font-medium text-rose-300 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Delete
+                            </button>
+                          )
                         )}
                       </div>
                     </td>

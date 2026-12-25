@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Award, Layers, TrendingUp } from 'lucide-react';
-import type { GameweekHistoryEntry, ManagerProfile } from '../types/fpl.ts';
+import { Award, Layers, Lock, Scale, TrendingUp } from 'lucide-react';
+import { fetchManagerHistoryWithFallback } from '../utils/clientFplFallback.ts';
+import { computePostGwReview, formatWhole } from '../utils/fplEngine.ts';
+import type { FPLPlayer, FPLTeam, GameweekHistoryEntry, ManagerProfile } from '../types/fpl.ts';
 
 interface HistoryChartViewProps {
   manager: ManagerProfile;
   seasonLabel: string;
+  playersById: Map<number, FPLPlayer>;
+  teamsById: Map<number, FPLTeam>;
+  isPro: boolean;
+  onRequestPro: (featureLabel: string) => void;
 }
 
 const CHIP_LABELS: Record<string, string> = {
@@ -14,7 +20,14 @@ const CHIP_LABELS: Record<string, string> = {
   freehit: 'FH',
 };
 
-export const HistoryChartView: React.FC<HistoryChartViewProps> = ({ manager, seasonLabel }) => {
+export const HistoryChartView: React.FC<HistoryChartViewProps> = ({
+  manager,
+  seasonLabel,
+  playersById,
+  teamsById,
+  isPro,
+  onRequestPro,
+}) => {
   const [history, setHistory] = useState<GameweekHistoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [chartMode, setChartMode] = useState<'rank' | 'points'>('rank');
@@ -23,9 +36,8 @@ export const HistoryChartView: React.FC<HistoryChartViewProps> = ({ manager, sea
   useEffect(() => {
     let active = true;
     setLoading(true);
-    fetch(`/api/fpl/manager/${manager.id}/history`)
-      .then((r) => r.json())
-      .then((data: { history?: GameweekHistoryEntry[] }) => {
+    fetchManagerHistoryWithFallback(manager.id)
+      .then((data) => {
         if (active && Array.isArray(data.history)) {
           setHistory(data.history);
           setHoveredGw(data.history[data.history.length - 1]?.event ?? null);
@@ -75,6 +87,17 @@ export const HistoryChartView: React.FC<HistoryChartViewProps> = ({ manager, sea
 
   const activePoint =
     history.find((h) => h.event === hoveredGw) ?? history[history.length - 1] ?? null;
+
+  const postGwReport = useMemo(
+    () =>
+      computePostGwReview({
+        selectedGwEntry: activePoint,
+        picks: manager.picks,
+        playersById,
+        teamsById,
+      }),
+    [activePoint, manager.picks, playersById, teamsById]
+  );
 
   if (loading) {
     return (
@@ -156,7 +179,7 @@ export const HistoryChartView: React.FC<HistoryChartViewProps> = ({ manager, sea
             {stats.totalBenchPts} pts
           </p>
           <p className="mt-0.5 text-xs text-slate-400 font-mono">
-            Avg {(stats.totalBenchPts / Math.max(1, history.length)).toFixed(1)} / GW
+            Avg {Math.round(stats.totalBenchPts / Math.max(1, history.length))} / GW
           </p>
         </div>
 
@@ -411,6 +434,155 @@ export const HistoryChartView: React.FC<HistoryChartViewProps> = ({ manager, sea
           </div>
         )}
       </section>
+
+      {/* Post-Gameweek Luck & Hindsight Report */}
+      {postGwReport && (
+        <section className="rounded-xl border border-slate-800 bg-[#11192C] p-5 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                <Scale className="h-4 w-4 text-sky-400 shrink-0" />
+                GW {postGwReport.gw} Post-Gameweek Luck &amp; Hindsight Report
+              </h3>
+              <p className="text-xs text-slate-400">
+                Actual return vs. squad expected baseline, bench regret, and hold-or-sell xGI signals
+              </p>
+            </div>
+            <span
+              className={`font-mono text-xs font-semibold ${
+                postGwReport.luckLabel === 'Clinical Overperformance'
+                  ? 'text-emerald-400'
+                  : postGwReport.luckLabel === 'Unlucky Variance — Hold'
+                  ? 'text-amber-300'
+                  : 'text-sky-400'
+              }`}
+            >
+              {postGwReport.luckLabel}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 border-t border-slate-800/80 pt-3.5">
+            <div>
+              <p className="text-xs text-slate-400">Actual vs Expected</p>
+              <p className="mt-0.5 font-mono text-lg font-bold text-white tabular-nums">
+                {postGwReport.actualPoints} vs {postGwReport.expectedSquadBaseline}
+              </p>
+              <p
+                className={`text-[11px] font-mono tabular-nums ${
+                  postGwReport.luckDelta >= 0 ? 'text-emerald-400' : 'text-amber-300'
+                }`}
+              >
+                {postGwReport.luckDelta >= 0 ? '+' : ''}
+                {postGwReport.luckDelta} luck variance
+              </p>
+            </div>
+
+            <div>
+              <p className="text-xs text-slate-400">Bench Regret</p>
+              <p className="mt-0.5 font-mono text-lg font-bold text-amber-300 tabular-nums">
+                {postGwReport.pointsOnBench} pts
+              </p>
+              <p className="text-[11px] text-slate-500">
+                {postGwReport.pointsOnBench >= 12 ? 'Heavy bench haul — check Bench Order' : 'Clean starting XI selection'}
+              </p>
+            </div>
+
+            <div>
+              <p className="text-xs text-slate-400">Captaincy Hindsight</p>
+              <p className="mt-0.5 font-mono text-lg font-bold text-sky-400 tabular-nums">
+                {postGwReport.missedCaptainPts === 0
+                  ? 'Optimal!'
+                  : `-${postGwReport.missedCaptainPts} pts`}
+              </p>
+              <p className="text-[11px] text-slate-500 truncate">
+                {postGwReport.captainName} ({postGwReport.captainEventPts}) vs {postGwReport.bestXiName} ({postGwReport.bestXiEventPts})
+              </p>
+            </div>
+
+            <div>
+              <p className="text-xs text-slate-400">Hits &amp; Vs Average</p>
+              <p
+                className={`mt-0.5 font-mono text-lg font-bold tabular-nums ${
+                  postGwReport.actualPoints - postGwReport.hitsTaken >= postGwReport.gwAverage
+                    ? 'text-emerald-400'
+                    : 'text-rose-400'
+                }`}
+              >
+                {postGwReport.actualPoints - postGwReport.hitsTaken - postGwReport.gwAverage >= 0 ? '+' : ''}
+                {postGwReport.actualPoints - postGwReport.hitsTaken - postGwReport.gwAverage} vs Avg
+              </p>
+              <p className="text-[11px] text-slate-500">
+                GW Avg {postGwReport.gwAverage} · Hits -{postGwReport.hitsTaken}
+              </p>
+            </div>
+          </div>
+
+          {/* Unlucky Holds vs Sell Candidates */}
+          <div className="relative grid grid-cols-1 md:grid-cols-2 gap-4 border-t border-slate-800/80 pt-4">
+            <div className={`space-y-2 ${!isPro ? 'blur-sm select-none pointer-events-none' : ''}`}>
+              <p className="text-xs font-semibold text-emerald-400">
+                Unlucky Variance — Hold (Strong xGI / xP, Low Recent Output)
+              </p>
+              {postGwReport.unluckyHolds.length === 0 ? (
+                <p className="text-xs text-slate-400">No major xGI underperformers in your current squad.</p>
+              ) : (
+                <div className="divide-y divide-slate-800/80 text-xs">
+                  {postGwReport.unluckyHolds.map((item) => (
+                    <div key={item.player.id} className="flex items-center justify-between py-2 first:pt-0 last:pb-0">
+                      <span className="text-white font-medium">
+                        {item.player.webName}{' '}
+                        <span className="font-mono text-slate-400">{item.teamShort}</span>
+                      </span>
+                      <span className="font-mono text-emerald-400 tabular-nums">
+                        {formatWhole(item.expectedGi)} xGI · Last GW {item.actualPts} pts
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className={`space-y-2 ${!isPro ? 'blur-sm select-none pointer-events-none' : ''}`}>
+              <p className="text-xs font-semibold text-rose-400">
+                Cold / Flagged — Review to Sell
+              </p>
+              {postGwReport.sellSignals.length === 0 ? (
+                <p className="text-xs text-slate-400">Every outfield player holds solid form &amp; availability.</p>
+              ) : (
+                <div className="divide-y divide-slate-800/80 text-xs">
+                  {postGwReport.sellSignals.map((item) => (
+                    <div key={item.player.id} className="flex items-center justify-between py-2 first:pt-0 last:pb-0">
+                      <span className="text-white font-medium">
+                        {item.player.webName}{' '}
+                        <span className="font-mono text-slate-400">{item.teamShort}</span>
+                      </span>
+                      <span className="font-mono text-rose-300 tabular-nums">
+                        Form {formatWhole(item.form)} · {formatWhole(item.xPts)} xP
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {!isPro && (
+              <div className="md:col-span-2 flex items-center justify-between gap-2 border-t border-slate-800 pt-3 text-xs">
+                <span className="text-slate-400">
+                  Unlock Hold vs. Sell xGI variance breakdown for your entire 15-man squad
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRequestPro('Post-Gameweek Luck & xGI Variance Report')}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-400/40 bg-indigo-600/90 hover:bg-indigo-500 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+                >
+                  <Lock className="h-3.5 w-3.5" />
+                  Unlock Pro
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
     </div>
   );
 };
