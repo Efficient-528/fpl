@@ -8,12 +8,10 @@ import {
   BookmarkCheck,
   CheckCircle2,
   ClipboardCheck,
-  Crown,
   Download,
   Flame,
   LayoutGrid,
   LineChart,
-  List,
   Minus,
   Plus,
   RefreshCw,
@@ -22,8 +20,8 @@ import {
   Search,
   Share2,
   Sparkles,
+  Swords,
   Trash2,
-  Users,
   X,
   XCircle,
 } from 'lucide-react';
@@ -54,10 +52,34 @@ import {
   saveProjectedSquad,
 } from '../services/firestoreService.ts';
 import { getClubKit } from '../utils/clubColors.ts';
+import { hasLegacyFakeFallbackPicks } from '../utils/clientFplFallback.ts';
 import { buildSquadWhatsAppUrl } from '../utils/shareCard.ts';
 import { FdrBadge, SetPieceBadges, TeamNewsBadge } from './PlayerBadges.tsx';
 import { HistoryChartView } from './HistoryChartView.tsx';
 import { PreDeadlineCheckView } from './PreDeadlineCheckView.tsx';
+import { PlayerH2HModal } from './PlayerH2HModal.tsx';
+
+const BUILDER_SLOTS: Array<{
+  position: number;
+  elementType: 1 | 2 | 3 | 4;
+  positionLabel: Position;
+}> = [
+  { position: 1, elementType: 1, positionLabel: 'GKP' },
+  { position: 2, elementType: 2, positionLabel: 'DEF' },
+  { position: 3, elementType: 2, positionLabel: 'DEF' },
+  { position: 4, elementType: 2, positionLabel: 'DEF' },
+  { position: 5, elementType: 2, positionLabel: 'DEF' },
+  { position: 6, elementType: 3, positionLabel: 'MID' },
+  { position: 7, elementType: 3, positionLabel: 'MID' },
+  { position: 8, elementType: 3, positionLabel: 'MID' },
+  { position: 9, elementType: 3, positionLabel: 'MID' },
+  { position: 10, elementType: 4, positionLabel: 'FWD' },
+  { position: 11, elementType: 4, positionLabel: 'FWD' },
+  { position: 12, elementType: 1, positionLabel: 'GKP' },
+  { position: 13, elementType: 2, positionLabel: 'DEF' },
+  { position: 14, elementType: 3, positionLabel: 'MID' },
+  { position: 15, elementType: 4, positionLabel: 'FWD' },
+];
 
 interface MySquadViewProps {
   bootstrap: BootstrapPayload;
@@ -73,7 +95,6 @@ interface MySquadViewProps {
   onLookupManager: (id: number) => void;
   onSyncLive: () => void;
   onUpdatePicks: (picks: SquadPick[]) => void;
-  onOpenSim: () => void;
 }
 
 interface DraftSlotOverride {
@@ -184,11 +205,10 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
   onLookupManager,
   onSyncLive,
   onUpdatePicks,
-  onOpenSim,
 }) => {
   const [teamIdInput, setTeamIdInput] = useState(String(manager.id));
   const [mobileLookupOpen, setMobileLookupOpen] = useState(false);
-  const [viewMode, setViewMode] = useState<'pitch' | 'list' | 'deadline' | 'history'>('pitch');
+  const [viewMode, setViewMode] = useState<'pitch' | 'deadline' | 'history'>('pitch');
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
 
   // Interactive Next-GW Projected Points Manual Transfer Mode on My Squad Pitch
@@ -197,6 +217,7 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
   const [slotOverrides, setSlotOverrides] = useState<Record<number, DraftSlotOverride>>({});
   const [inspectedSlotPos, setInspectedSlotPos] = useState<number | null>(null);
   const [pickerSlotPos, setPickerSlotPos] = useState<number | null>(null);
+  const [pickerH2hCandidate, setPickerH2hCandidate] = useState<FPLPlayer | null>(null);
   const [pickerSearch, setPickerSearch] = useState('');
   const [pickerClub, setPickerClub] = useState<number | 'ALL'>('ALL');
   const [pickerSort, setPickerSort] = useState<ModalSortKey>('xPts');
@@ -232,8 +253,14 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
     setPickerSlotPos(null);
     setSubSourcePos(null);
 
-    // 1. Instant local cache restore (zero flicker)
-    const localSaved = loadLocalSavedProjectedSquad(userId, manager.id, bootstrap.nextGw);
+    // 1. Instant local cache restore (zero flicker), ignoring any legacy poisoned drafts
+    const localSavedRaw = loadLocalSavedProjectedSquad(userId, manager.id, bootstrap.nextGw);
+    const localSaved =
+      localSavedRaw &&
+      localSavedRaw.picks.length === 15 &&
+      !hasLegacyFakeFallbackPicks(localSavedRaw.picks)
+        ? localSavedRaw
+        : null;
     if (localSaved) {
       setSavedDraft(localSaved);
       setSlotOverrides(overridesArrayToRecord(localSaved.slotOverrides));
@@ -249,7 +276,11 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
     loadSavedProjectedSquad(userId, manager.id, bootstrap.nextGw)
       .then((cloudSaved) => {
         if (!active) return;
-        if (cloudSaved) {
+        if (
+          cloudSaved &&
+          cloudSaved.picks.length === 15 &&
+          !hasLegacyFakeFallbackPicks(cloudSaved.picks)
+        ) {
           setSavedDraft(cloudSaved);
           setSlotOverrides(overridesArrayToRecord(cloudSaved.slotOverrides));
           setHasUnsavedChanges(false);
@@ -357,7 +388,10 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
     );
   };
 
-  // Build effective picks (combining Best XI Optimizer OR manual pitch transfers OR real manager.picks)
+  // True when official picks have not locked yet (e.g. brand-new GW 19 manager) and no 15-man squad is saved yet
+  const isManualBuilderMode = manager.picks.length < 15;
+
+  // Build effective picks (combining Manual 15-Slot Builder OR Best XI Optimizer OR manual pitch transfers OR real manager.picks)
   const effectivePicks = useMemo<
     Array<{
       pick: SquadPick;
@@ -369,6 +403,31 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
       positionLabel?: Position;
     }>
   >(() => {
+    if (isManualBuilderMode) {
+      return BUILDER_SLOTS.map((slot) => {
+        const ov = slotOverrides[slot.position];
+        const chosenPlayer =
+          ov && ov.replacementPlayerId !== null
+            ? playersById.get(ov.replacementPlayerId) ?? null
+            : null;
+        return {
+          pick: {
+            playerId: chosenPlayer?.id ?? 0,
+            position: slot.position,
+            multiplier: slot.position <= 11 ? 1 : 0,
+            isCaptain: false,
+            isViceCaptain: false,
+          },
+          player: chosenPlayer,
+          isEmptySlot: !chosenPlayer,
+          isNewTransfer: Boolean(chosenPlayer),
+          removedPlayer: null,
+          requiredElementType: slot.elementType,
+          positionLabel: slot.positionLabel,
+        };
+      });
+    }
+
     if (bestXiOpen && activeBestXi) {
       const moveByInId = new Map(activeBestXi.moves.map((m) => [m.inPlayer.id, m]));
       return activeBestXi.optimizedPicks.map((pick) => {
@@ -414,7 +473,7 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
         removedPlayer: origPlayer,
       };
     });
-  }, [bestXiOpen, activeBestXi, manager.picks, slotOverrides, playersById]);
+  }, [isManualBuilderMode, bestXiOpen, activeBestXi, manager.picks, slotOverrides, playersById]);
 
   const starters = useMemo(
     () =>
@@ -455,6 +514,30 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
 
   // Live sandbox bank, transfer count, empty slot count & hit cost
   const draftStats = useMemo(() => {
+    if (isManualBuilderMode) {
+      let remaining = 100.0;
+      let filledCount = 0;
+      for (const slot of BUILDER_SLOTS) {
+        const ov = slotOverrides[slot.position];
+        if (ov && ov.replacementPlayerId !== null) {
+          const rep = playersById.get(ov.replacementPlayerId);
+          if (rep) {
+            remaining -= rep.price;
+            filledCount += 1;
+          }
+        }
+      }
+      return {
+        bank: Number(remaining.toFixed(1)),
+        completedTransfers: 0,
+        emptySlots: Math.max(0, 15 - filledCount),
+        filledBuilderCount: filledCount,
+        hitCost: 0,
+        xPtsDelta: 0,
+        netAfterHit: 0,
+      };
+    }
+
     let bank = manager.bank;
     let completedTransfers = 0;
     let emptySlots = 0;
@@ -481,11 +564,20 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
       bank: Number(bank.toFixed(1)),
       completedTransfers,
       emptySlots,
+      filledBuilderCount: 15 - emptySlots,
       hitCost,
       xPtsDelta,
       netAfterHit,
     };
-  }, [slotOverrides, manager.bank, manager.freeTransfers, playersById, projectedXI, baselineProjectedXI]);
+  }, [
+    isManualBuilderMode,
+    slotOverrides,
+    manager.bank,
+    manager.freeTransfers,
+    playersById,
+    projectedXI,
+    baselineProjectedXI,
+  ]);
 
   const activeOwnedIds = useMemo(() => {
     const set = new Set<number>();
@@ -494,6 +586,17 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
     });
     return set;
   }, [effectivePicks]);
+
+  // Enforce FPL's max 3 players per Premier League club rule in the player picker
+  const activeClubCounts = useMemo(() => {
+    const counts = new Map<number, number>();
+    effectivePicks.forEach((item) => {
+      if (!item.player) return;
+      if (pickerSlotPos !== null && item.pick.position === pickerSlotPos) return;
+      counts.set(item.player.teamId, (counts.get(item.player.teamId) ?? 0) + 1);
+    });
+    return counts;
+  }, [effectivePicks, pickerSlotPos]);
 
   const captainItem = starters.find((item) => item.pick.isCaptain);
   const captainPlayer = captainItem?.player ?? null;
@@ -512,11 +615,28 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
     };
   }, [starters]);
 
-  // Active picker slot context (for searching & bringing in a replacement)
-  const activePickerOverride = pickerSlotPos !== null ? slotOverrides[pickerSlotPos] ?? null : null;
-  const activePickerOriginalPlayer = activePickerOverride
-    ? playersById.get(activePickerOverride.originalPlayerId) ?? null
-    : null;
+  // Active picker slot context (supports both manual 15-slot builder & pitch transfer replacements)
+  const activePickerOverride = useMemo<DraftSlotOverride | null>(() => {
+    if (pickerSlotPos === null) return null;
+    if (slotOverrides[pickerSlotPos]) return slotOverrides[pickerSlotPos];
+    if (isManualBuilderMode) {
+      const slot = BUILDER_SLOTS.find((s) => s.position === pickerSlotPos);
+      if (slot) {
+        return {
+          originalPlayerId: 0,
+          replacementPlayerId: null,
+          requiredElementType: slot.elementType,
+          positionLabel: slot.positionLabel,
+        };
+      }
+    }
+    return null;
+  }, [pickerSlotPos, slotOverrides, isManualBuilderMode]);
+
+  const activePickerOriginalPlayer =
+    activePickerOverride && activePickerOverride.originalPlayerId > 0
+      ? playersById.get(activePickerOverride.originalPlayerId) ?? null
+      : null;
 
   const sortedTeams = useMemo(
     () => [...bootstrap.teams].sort((a, b) => a.name.localeCompare(b.name)),
@@ -582,6 +702,21 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
   };
 
   const handleRemovePlayerFromPitch = (pickPosition: number, currentPlayer: FPLPlayer) => {
+    if (isManualBuilderMode) {
+      setSlotOverrides((prev) => {
+        const next = { ...prev };
+        delete next[pickPosition];
+        return next;
+      });
+      setHasUnsavedChanges(true);
+      setPickerSlotPos(pickPosition);
+      setPickerSearch('');
+      setPickerClub('ALL');
+      setPickerSort('xPts');
+      setPickerVisibleLimit(60);
+      return;
+    }
+
     const existing = slotOverrides[pickPosition];
     const originalId = existing ? existing.originalPlayerId : currentPlayer.id;
 
@@ -616,6 +751,30 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
 
   const handleBringInPlayer = (newPlayer: FPLPlayer) => {
     if (pickerSlotPos === null) return;
+    if ((activeClubCounts.get(newPlayer.teamId) ?? 0) >= 3) {
+      const clubName = teamsById.get(newPlayer.teamId)?.name ?? 'that club';
+      setStatusNotice(`FPL allows a maximum of 3 players from ${clubName}.`);
+      return;
+    }
+
+    if (isManualBuilderMode) {
+      const slot = BUILDER_SLOTS.find((s) => s.position === pickerSlotPos);
+      if (!slot) return;
+      setSlotOverrides((prev) => ({
+        ...prev,
+        [pickerSlotPos]: {
+          originalPlayerId: 0,
+          replacementPlayerId: newPlayer.id,
+          requiredElementType: slot.elementType,
+          positionLabel: slot.positionLabel,
+        },
+      }));
+      setHasUnsavedChanges(true);
+      setPickerSlotPos(null);
+      setPickerSearch('');
+      return;
+    }
+
     const existing = slotOverrides[pickerSlotPos];
     if (!existing) return;
 
@@ -646,6 +805,48 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
     }
     setSavingDraft(true);
     try {
+      if (isManualBuilderMode) {
+        const startersWithXpts = BUILDER_SLOTS.filter((s) => s.position <= 11)
+          .map((slot) => {
+            const pid = slotOverrides[slot.position]?.replacementPlayerId ?? 0;
+            const pl = playersById.get(pid);
+            return { position: slot.position, playerId: pid, xPts: pl?.xPts ?? 0 };
+          })
+          .sort((a, b) => b.xPts - a.xPts);
+
+        const capPos = startersWithXpts[0]?.position ?? 10;
+        const vcPos = startersWithXpts[1]?.position ?? 6;
+
+        const builtPicks: SquadPick[] = BUILDER_SLOTS.map((slot) => {
+          const pid = slotOverrides[slot.position]?.replacementPlayerId ?? 0;
+          const isCap = slot.position === capPos;
+          const isVc = slot.position === vcPos;
+          return {
+            playerId: pid,
+            position: slot.position,
+            multiplier: slot.position > 11 ? 0 : isCap ? 2 : 1,
+            isCaptain: isCap,
+            isViceCaptain: isVc,
+          };
+        });
+
+        const saved = await saveProjectedSquad({
+          uid: userId,
+          fplManagerId: manager.id,
+          gameweek: bootstrap.nextGw,
+          picks: builtPicks,
+          slotOverrides: [],
+        });
+        setSlotOverrides({});
+        setSavedDraft(saved);
+        setHasUnsavedChanges(false);
+        onUpdatePicks(builtPicks);
+        setStatusNotice(
+          `Saved ${manager.teamName}'s 15-man squad for GW ${bootstrap.nextGw}! You can now run Best XI, swap bench players, pick your captain, and simulate transfers.`
+        );
+        return;
+      }
+
       const saved = await saveProjectedSquad({
         uid: userId,
         fplManagerId: manager.id,
@@ -680,8 +881,11 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
       setSubSourcePos(null);
       if (livePicks.length === 15) {
         onUpdatePicks(livePicks);
+        setStatusNotice(`Reset back to your official live GW ${bootstrap.currentGw} FPL squad.`);
+      } else {
+        onUpdatePicks([]);
+        setStatusNotice(`Cleared saved draft. Select your 15 players on the pitch or tap Sync Live once GW ${manager.startedEvent ?? bootstrap.nextGw} locks.`);
       }
-      setStatusNotice(`Reset back to your official live GW ${bootstrap.currentGw} FPL squad.`);
     } finally {
       setClearingDraft(false);
     }
@@ -876,6 +1080,12 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
   );
 
   const handleToggleBestXI = () => {
+    if (isManualBuilderMode) {
+      setStatusNotice(
+        `Fill and save your 15 players on the pitch below first, then open Best XI to optimize your lineup.`
+      );
+      return;
+    }
     if (!bestXiOpen) {
       setProjectionMode(false);
       setInspectedSlotPos(null);
@@ -1011,19 +1221,33 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
         <div className="oracle-kpi rounded-2xl sm:rounded-xl border border-slate-800/90 p-3.5 sm:p-4">
           <p className="text-[11px] sm:text-xs font-semibold text-slate-400">Overall Rank</p>
           <p className="mt-1 sm:mt-1.5 font-mono text-xl sm:text-[26px] font-extrabold tracking-tight text-white tabular-nums truncate">
-            #{manager.overallRank.toLocaleString()}
+            {manager.overallRank > 0 ? `#${manager.overallRank.toLocaleString()}` : 'Unranked'}
           </p>
           <p
             className={`mt-1 sm:mt-1.5 inline-flex items-center gap-1 text-[11px] sm:text-xs font-mono tabular-nums ${
-              rankImproved ? 'text-emerald-400' : 'text-rose-400'
+              manager.overallRank === 0
+                ? 'text-sky-300'
+                : rankImproved
+                ? 'text-emerald-400'
+                : 'text-rose-400'
             }`}
           >
-            {rankImproved ? (
-              <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+            {manager.overallRank === 0 ? (
+              <span className="truncate">
+                Starts GW {manager.startedEvent ?? bootstrap.nextGw}
+              </span>
             ) : (
-              <ArrowDownRight className="h-3.5 w-3.5 shrink-0" />
+              <>
+                {rankImproved ? (
+                  <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <ArrowDownRight className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="truncate">
+                  {rankDelta > 0 ? `${rankDelta.toLocaleString()} places` : 'Steady'}
+                </span>
+              </>
             )}
-            <span className="truncate">{rankDelta > 0 ? `${rankDelta.toLocaleString()} places` : 'Steady'}</span>
           </p>
         </div>
 
@@ -1161,14 +1385,6 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={onOpenSim}
-              className="inline-flex min-h-[40px] sm:min-h-0 items-center gap-1.5 rounded-xl sm:rounded-lg bg-slate-900/90 sm:bg-slate-800/80 hover:bg-slate-700 border border-slate-800 sm:border-slate-700 px-3 py-2 text-xs font-semibold sm:font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 active:scale-95 cursor-pointer"
-            >
-              <Users className="h-3.5 w-3.5 text-emerald-400 sm:text-current" />
-              Full Sim
-            </button>
-            <button
-              type="button"
               onClick={handleExportPng}
               className="inline-flex min-h-[40px] sm:min-h-0 items-center gap-1.5 rounded-xl sm:rounded-lg bg-slate-900/90 sm:bg-slate-800/80 hover:bg-slate-700 border border-slate-800 sm:border-slate-700 px-3 py-2 text-xs font-semibold sm:font-medium text-slate-200 transition-colors whitespace-nowrap shrink-0 active:scale-95 cursor-pointer"
             >
@@ -1187,8 +1403,8 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
           </div>
         </div>
 
-        {/* View Mode Switcher: Full-width 4-Segment Control on Mobile */}
-        <div className="grid grid-cols-4 sm:inline-flex items-center gap-1 sm:gap-0 rounded-xl sm:rounded-lg border border-slate-800 bg-slate-900/95 p-1">
+        {/* View Mode Switcher: Full-width 3-Segment Control on Mobile */}
+        <div className="grid grid-cols-3 sm:inline-flex items-center gap-1 sm:gap-0 rounded-xl sm:rounded-lg border border-slate-800 bg-slate-900/95 p-1">
           <button
             type="button"
             onClick={() => setViewMode('pitch')}
@@ -1200,18 +1416,6 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
           >
             <LayoutGrid className="h-3.5 w-3.5 shrink-0" />
             Pitch
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode('list')}
-            className={`inline-flex min-h-[40px] sm:min-h-0 items-center justify-center gap-1.5 rounded-lg sm:rounded-md px-2 sm:px-2.5 py-1.5 sm:py-1 text-xs font-bold sm:font-medium transition-colors whitespace-nowrap cursor-pointer ${
-              viewMode === 'list'
-                ? 'bg-emerald-500/20 sm:bg-slate-700 text-emerald-300 sm:text-white border border-emerald-500/35 sm:border-transparent'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <List className="h-3.5 w-3.5 shrink-0" />
-            List
           </button>
           <button
             type="button"
@@ -1753,6 +1957,92 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
         </section>
       )}
 
+      {/* New Team / Official Picks Not Locked Yet Banner + 15-Slot Pitch Builder Bar */}
+      {isManualBuilderMode && viewMode === 'pitch' && (
+        <section
+          className={`rounded-2xl sm:rounded-xl border p-4 sm:p-5 space-y-3.5 ${
+            manager.picksStatus === 'unavailable'
+              ? 'border-amber-400/50 bg-gradient-to-br from-amber-500/12 via-slate-900 to-slate-950'
+              : 'border-sky-400/45 bg-gradient-to-br from-sky-500/12 via-slate-900 to-emerald-500/10'
+          }`}
+        >
+          <div className="flex flex-col md:flex-row md:items-start justify-between gap-3">
+            <div className="space-y-1.5 min-w-0">
+              <p className="font-display text-sm sm:text-base font-extrabold text-white flex items-center gap-2">
+                <AlertTriangle
+                  className={`h-4.5 w-4.5 shrink-0 ${
+                    manager.picksStatus === 'unavailable' ? 'text-amber-400' : 'text-sky-400'
+                  }`}
+                />
+                <span>
+                  {manager.picksStatus === 'unavailable'
+                    ? `Could Not Load Official GW ${bootstrap.currentGw} Picks Yet`
+                    : `${manager.teamName} Starts in GW ${manager.startedEvent ?? bootstrap.nextGw} — Squad Locked Until Deadline`}
+                </span>
+              </p>
+              <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                {manager.picksNotice ||
+                  `Official Fantasy Premier League keeps brand-new squads private until the GW ${
+                    manager.startedEvent ?? bootstrap.nextGw
+                  } deadline passes. Tap any empty slot on the pitch below to enter your exact 15 players right now, then tap Save Team — or tap Sync Live once GW ${
+                    manager.startedEvent ?? bootstrap.nextGw
+                  } locks.`}
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={savingDraft || draftStats.emptySlots > 0}
+                onClick={handleSaveProjectedTeam}
+                className="inline-flex min-h-[44px] sm:min-h-0 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg bg-emerald-400 hover:bg-emerald-300 px-3.5 py-2 text-xs font-extrabold text-slate-950 transition-all disabled:opacity-45 active:scale-95 whitespace-nowrap cursor-pointer"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {savingDraft
+                  ? 'Saving...'
+                  : draftStats.emptySlots === 0
+                  ? 'Save My 15-Man Team'
+                  : `Save Team (${draftStats.filledBuilderCount}/15)`}
+              </button>
+              <button
+                type="button"
+                onClick={onSyncLive}
+                disabled={loadingManager}
+                className="inline-flex min-h-[44px] sm:min-h-0 items-center justify-center gap-1.5 rounded-xl sm:rounded-lg border border-slate-700 bg-slate-950 hover:bg-slate-800 px-3.5 py-2 text-xs font-bold text-slate-200 transition-all active:scale-95 whitespace-nowrap cursor-pointer"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 text-sky-400 ${loadingManager ? 'animate-spin' : ''}`} />
+                {loadingManager ? 'Syncing...' : 'Retry Live Sync'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 border-t border-slate-800/80 pt-3 font-mono text-xs tabular-nums">
+            <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2">
+              <span className="block text-[10px] text-slate-400">PLAYERS ENTERED</span>
+              <span className="text-sm font-bold text-emerald-400">
+                {draftStats.filledBuilderCount} / 15
+              </span>
+            </div>
+            <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2">
+              <span className="block text-[10px] text-slate-400">BUDGET LEFT</span>
+              <span
+                className={`text-sm font-bold ${
+                  draftStats.bank < 0 ? 'text-rose-400' : 'text-white'
+                }`}
+              >
+                £{draftStats.bank.toFixed(1)}m
+              </span>
+            </div>
+            <div className="rounded-lg bg-slate-950/80 border border-slate-800 px-3 py-2">
+              <span className="block text-[10px] text-slate-400">GW {bootstrap.nextGw} xPTS</span>
+              <span className="text-sm font-bold text-sky-400">
+                {draftStats.filledBuilderCount > 0 ? formatPointsRange(projectedXI, 'team') : '—'}
+              </span>
+            </div>
+          </div>
+        </section>
+      )}
+
       {statusNotice && (
         <div className="flex items-center justify-between rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
           <span>{statusNotice}</span>
@@ -1797,7 +2087,7 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
         </div>
       )}
 
-      {/* PRE-DEADLINE TEAM CHECK / SEASON HISTORY / PITCH / LIST */}
+      {/* PRE-DEADLINE TEAM CHECK / SEASON HISTORY / PITCH */}
       {viewMode === 'deadline' ? (
         <PreDeadlineCheckView
           nextGw={bootstrap.nextGw}
@@ -1806,7 +2096,10 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
           teamsById={teamsById}
           isPro={isPro}
           onApplyOptimalBench={handleApplyOptimalBench}
-          onOpenSim={onOpenSim}
+          onFixOnPitch={() => {
+            setViewMode('pitch');
+            setProjectionMode(true);
+          }}
           onRequestPro={onRequestPro}
         />
       ) : viewMode === 'history' ? (
@@ -1818,7 +2111,7 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
           isPro={isPro}
           onRequestPro={onRequestPro}
         />
-      ) : viewMode === 'pitch' ? (
+      ) : (
         /* ENHANCED STADIUM TACTICAL PITCH VIEW */
         <div className="space-y-3 sm:space-y-4">
           <div className="oracle-pitch relative overflow-visible rounded-2xl border border-emerald-500/25 px-2 py-3 sm:p-6">
@@ -1840,15 +2133,15 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                   {groupedStarters[pos].map((item) => {
                     const { pick, player, isEmptySlot, isNewTransfer, removedPlayer } = item;
 
-                    // Empty Pitch Slot (after user clicked Remove Player)
+                    // Empty Pitch Slot (after user clicked Remove Player OR inside New Team 15-Slot Builder)
                     if (isEmptySlot || !player) {
                       return (
                         <div
                           key={`empty-${pick.position}`}
-                          className="flex flex-1 min-w-0 max-w-[76px] sm:flex-none sm:max-w-none sm:w-[156px] flex-col items-center justify-between rounded-lg sm:rounded-xl border-2 border-dashed border-emerald-400/60 bg-slate-950/80 p-1.5 sm:p-3 text-center"
+                          className="flex flex-1 min-w-0 max-w-[78px] sm:flex-none sm:max-w-none sm:w-[156px] flex-col items-center justify-between rounded-lg sm:rounded-xl border-2 border-dashed border-emerald-400/60 bg-slate-950/80 p-1.5 sm:p-3 text-center"
                         >
                           <span className="font-mono text-[8px] sm:text-[10px] font-bold text-amber-300 truncate max-w-full">
-                            {removedPlayer ? `Out: ${removedPlayer.webName}` : `Empty ${pos}`}
+                            {removedPlayer ? `Out: ${removedPlayer.webName}` : `Select ${pos}`}
                           </span>
                           <button
                             type="button"
@@ -1862,13 +2155,19 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                             <Plus className="h-3 w-3 shrink-0" />
                             <span>Add {pos}</span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRestoreSlot(pick.position)}
-                            className="text-[8px] sm:text-[10px] text-slate-400 hover:text-white underline cursor-pointer"
-                          >
-                            Restore
-                          </button>
+                          {removedPlayer ? (
+                            <button
+                              type="button"
+                              onClick={() => handleRestoreSlot(pick.position)}
+                              className="text-[8px] sm:text-[10px] text-slate-400 hover:text-white underline cursor-pointer"
+                            >
+                              Restore
+                            </button>
+                          ) : (
+                            <span className="text-[8px] sm:text-[10px] text-slate-500 font-mono">
+                              Slot #{pick.position}
+                            </span>
+                          )}
                         </div>
                       );
                     }
@@ -1896,6 +2195,12 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                       <div
                         key={`slot-${pick.position}-${player.id}`}
                         onClick={() => {
+                          if (isManualBuilderMode) {
+                            setPickerSlotPos(pick.position);
+                            setPickerSearch('');
+                            setPickerClub('ALL');
+                            return;
+                          }
                           if (isValidSubTarget && subSourcePos !== null) {
                             executeSwap(subSourcePos, pick.position);
                             return;
@@ -1979,6 +2284,16 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                                   {avail.detail}
                                 </p>
                               </div>
+
+                              {/* Head-to-Head Matchup Stats */}
+                              <button
+                                type="button"
+                                onClick={() => setInspectedSlotPos(pick.position)}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-2 text-xs font-bold text-emerald-200 transition-colors cursor-pointer"
+                              >
+                                <Swords className="h-3.5 w-3.5" />
+                                Head-to-Head Stats
+                              </button>
 
                               {/* Sub Off to Bench Action */}
                               <button
@@ -2149,7 +2464,7 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                       className="min-w-0 flex flex-col items-center justify-between rounded-lg border-2 border-dashed border-emerald-400/60 bg-slate-950/80 p-1.5 sm:p-3 text-center"
                     >
                       <span className="font-mono text-[8px] sm:text-[10px] text-amber-300 truncate max-w-full">
-                        {removedPlayer ? `Out: ${removedPlayer.webName}` : `Empty ${posLbl}`}
+                        {removedPlayer ? `Out: ${removedPlayer.webName}` : `Bench ${posLbl}`}
                       </span>
                       <button
                         type="button"
@@ -2161,15 +2476,21 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                         className="my-1 inline-flex items-center gap-0.5 rounded-md bg-emerald-400 hover:bg-emerald-300 px-2 py-1 text-[9px] sm:text-xs font-bold text-slate-950 cursor-pointer"
                       >
                         <Plus className="h-3 w-3" />
-                        Add
+                        Add {posLbl}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRestoreSlot(pick.position)}
-                        className="text-[8px] sm:text-[10px] text-slate-400 hover:text-white underline cursor-pointer"
-                      >
-                        Restore
-                      </button>
+                      {removedPlayer ? (
+                        <button
+                          type="button"
+                          onClick={() => handleRestoreSlot(pick.position)}
+                          className="text-[8px] sm:text-[10px] text-slate-400 hover:text-white underline cursor-pointer"
+                        >
+                          Restore
+                        </button>
+                      ) : (
+                        <span className="text-[8px] sm:text-[10px] text-slate-500 font-mono">
+                          Sub #{index + 1}
+                        </span>
+                      )}
                     </div>
                   );
                 }
@@ -2196,6 +2517,12 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                   <div
                     key={`bench-${pick.position}-${player.id}`}
                     onClick={() => {
+                      if (isManualBuilderMode) {
+                        setPickerSlotPos(pick.position);
+                        setPickerSearch('');
+                        setPickerClub('ALL');
+                        return;
+                      }
                       if (isValidSubTarget && subSourcePos !== null) {
                         executeSwap(subSourcePos, pick.position);
                         return;
@@ -2273,6 +2600,16 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                               {avail.detail}
                             </p>
                           </div>
+
+                          {/* Head-to-Head Matchup Stats */}
+                          <button
+                            type="button"
+                            onClick={() => setInspectedSlotPos(pick.position)}
+                            className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 hover:bg-emerald-500/25 px-3 py-2 text-xs font-bold text-emerald-200 transition-colors cursor-pointer"
+                          >
+                            <Swords className="h-3.5 w-3.5" />
+                            Head-to-Head Stats
+                          </button>
 
                           {/* Sub Into Starting XI Action */}
                           <button
@@ -2371,281 +2708,61 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
             </div>
           </div>
         </div>
-      ) : (
-        /* LIST VIEW WITH 1-DECIMAL PRECISION & STICKY PLAYER COLUMN */
-        <div className="rounded-xl border border-slate-800 bg-[#11192C] overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[680px] text-left text-sm">
-              <thead className="border-b border-slate-800 bg-slate-950/60 text-xs text-slate-400">
-                <tr>
-                  <th className="sticky left-0 z-10 bg-[#0D1424] py-3 pl-4 pr-3 font-medium">Player</th>
-                  <th className="px-3 py-3 font-medium">Role</th>
-                  <th className="px-3 py-3 font-medium">Next Fixture</th>
-                  <th className="px-3 py-3 text-right font-medium">Price</th>
-                  <th className="px-3 py-3 text-right font-medium">Form</th>
-                  <th className="px-3 py-3 text-right font-medium">epNext</th>
-                  <th className="px-3 py-3 text-right font-medium">GW {bootstrap.nextGw} xPts</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {[...starters, ...bench].map((item) => {
-                  const { pick, player } = item;
-                  if (!player) return null;
-                  const team = teamsById.get(player.teamId);
-                  const nextFix = getUpcomingFixturesForTeam(
-                    player.teamId,
-                    bootstrap.fixtures,
-                    teamsById,
-                    bootstrap.nextGw,
-                    1
-                  )[0];
-                  const isBench = pick.position > 11;
-                  const displayXpts = pick.isCaptain ? player.xPts * 2 : player.xPts;
-
-                  return (
-                    <tr
-                      key={`list-${pick.position}-${player.id}`}
-                      className={`hover:bg-slate-800/40 ${isBench ? 'opacity-75 bg-slate-950/30' : ''}`}
-                    >
-                      <td className="sticky left-0 z-10 bg-[#11192C] py-2.5 pl-4 pr-3">
-                        <div className="flex items-center gap-2">
-                          <TeamNewsBadge player={player} compact />
-                          <div>
-                            <div className="flex items-center gap-1.5">
-                              <span className="font-medium text-white">{player.webName}</span>
-                              {pick.isCaptain && (
-                                <span className="rounded bg-emerald-500 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-950">
-                                  C
-                                </span>
-                              )}
-                              {pick.isViceCaptain && (
-                                <span className="rounded bg-slate-700 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-200">
-                                  VC
-                                </span>
-                              )}
-                              <SetPieceBadges player={player} />
-                            </div>
-                            <span className="font-mono text-[11px] text-slate-400">
-                              {team?.shortName ?? 'PL'} · {player.position}
-                            </span>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-400">
-                        {isBench ? `Bench #${pick.position - 11}` : 'Starter'}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        {nextFix && (
-                          <FdrBadge
-                            opponentShort={nextFix.opponentShort}
-                            isHome={nextFix.isHome}
-                            difficulty={nextFix.difficulty}
-                            isBlank={nextFix.isBlank}
-                          />
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-slate-300 tabular-nums">
-                        £{player.price.toFixed(1)}m
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-slate-200 tabular-nums">
-                        {formatWhole(player.form)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-slate-200 tabular-nums">
-                        {formatWhole(player.epNext)}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-mono font-bold text-sky-400 tabular-nums">
-                        {formatPointsRange(displayXpts)}
-                        {pick.isCaptain && (
-                          <span className="ml-1 text-[11px] text-emerald-400">(2x)</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
       )}
 
-      {/* NATIVE MOBILE PLAYER ACTION BOTTOM SHEET (Tap ANY starter or bench player on phones) */}
+      {/* UNIFIED PLAYER HEAD-TO-HEAD & ACTION MODAL (Tap or click ANY starter or bench player) */}
       {!bestXiOpen && inspectedSlotPos !== null && (() => {
         const target = effectivePicks.find((it) => it.pick.position === inspectedSlotPos);
         if (!target || !target.player) return null;
         const p = target.player;
-        const tm = teamsById.get(p.teamId);
-        const kit = getClubKit(tm?.shortName);
-        const nf = getUpcomingFixturesForTeam(p.teamId, bootstrap.fixtures, teamsById, bootstrap.nextGw, 1)[0];
-        const av = getAvailabilityMeta(p, Boolean(nf?.isBlank), bootstrap.nextGw);
         const isStarter = target.pick.position <= 11;
 
         return (
-          <div
-            className="sm:hidden fixed inset-0 z-50 flex items-end bg-black/75 backdrop-blur-sm"
-            onClick={() => setInspectedSlotPos(null)}
-          >
-            <div
-              className="mobile-sheet-enter w-full rounded-t-3xl border-t border-slate-700/90 bg-[#0B1222] px-4 pt-3 pb-safe shadow-2xl space-y-3.5"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Drag Handle */}
-              <div className="mx-auto h-1.5 w-10 rounded-full bg-slate-700" />
-
-              {/* Club Accent + Player Header */}
-              <div className="space-y-2">
-                <div
-                  className="h-1 w-full rounded-full"
-                  style={{
-                    background: `linear-gradient(90deg, ${kit.primary} 0%, ${kit.primary} 65%, ${kit.trim} 100%)`,
-                  }}
-                />
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <h3 className="font-display text-lg font-extrabold text-white truncate">
-                        {p.webName}
-                      </h3>
-                      {target.pick.isCaptain && (
-                        <span className="rounded-md bg-emerald-400 px-1.5 py-0.5 font-mono text-[10px] font-extrabold text-slate-950">
-                          CAPTAIN 2x
-                        </span>
-                      )}
-                    </div>
-                    <p className="font-mono text-xs text-slate-400 tabular-nums mt-0.5">
-                      {tm?.name ?? 'PL'} · {p.position} · £{p.price.toFixed(1)}m · Form {formatWhole(p.form)}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setInspectedSlotPos(null)}
-                    aria-label="Close player actions"
-                    className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-800 bg-slate-900 text-slate-300 active:scale-95 shrink-0 cursor-pointer"
-                  >
-                    <X className="h-5 w-5" />
-                  </button>
-                </div>
-
-                {/* Quick Projected Points + Next Fixture Row */}
-                <div className="grid grid-cols-2 gap-2">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-2">
-                    <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                      GW {bootstrap.nextGw} Projected
-                    </span>
-                    <span className="font-mono text-base font-extrabold text-sky-400 tabular-nums">
-                      {formatPointsRange(target.pick.isCaptain ? p.xPts * 2 : p.xPts)} xPts
-                    </span>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-2 flex items-center justify-between gap-2">
-                    <div>
-                      <span className="block text-[10px] font-semibold uppercase tracking-wide text-slate-400">
-                        Next Match
-                      </span>
-                      <span className="font-mono text-xs font-bold text-slate-200">
-                        GW {bootstrap.nextGw}
-                      </span>
-                    </div>
-                    {nf && (
-                      <FdrBadge
-                        opponentShort={nf.opponentShort}
-                        isHome={nf.isHome}
-                        difficulty={nf.difficulty}
-                        isBlank={nf.isBlank}
-                      />
-                    )}
-                  </div>
-                </div>
-              </div>
-
-              {/* Availability Status Card */}
-              <div
-                className={`rounded-2xl border px-3.5 py-2.5 text-xs ${
-                  av.tone === 'emerald'
-                    ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-200'
-                    : av.tone === 'amber'
-                    ? 'border-amber-500/40 bg-amber-500/12 text-amber-200'
-                    : 'border-rose-500/45 bg-rose-500/15 text-rose-200'
-                }`}
-              >
-                <div className="flex items-center gap-1.5 font-bold">
-                  {av.tone === 'emerald' ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
-                  ) : av.tone === 'amber' ? (
-                    <AlertTriangle className="h-4 w-4 text-amber-400 shrink-0" />
-                  ) : (
-                    <XCircle className="h-4 w-4 text-rose-400 shrink-0" />
-                  )}
-                  <span>{av.label}</span>
-                </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-slate-300">{av.detail}</p>
-              </div>
-
-              {/* Big Thumb-Friendly Action Buttons */}
-              <div className="space-y-2 pb-1">
-                {isStarter && !target.pick.isCaptain && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleSetCaptain(target.pick.position, p);
-                      setInspectedSlotPos(null);
-                    }}
-                    className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl border border-amber-400/45 bg-amber-500/15 px-4 py-3 text-sm font-extrabold text-amber-200 active:scale-[0.98] transition-transform cursor-pointer"
-                  >
-                    <Crown className="h-4.5 w-4.5 text-amber-400" />
-                    Make Captain (2x · {formatPointsRange(p.xPts * 2)} xP)
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => handleStartSub(target.pick.position)}
-                  className={`flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl px-4 py-3 text-sm font-extrabold transition-transform active:scale-[0.98] cursor-pointer ${
-                    target.pick.position > 11
-                      ? 'bg-emerald-400 text-slate-950'
-                      : 'bg-sky-400 text-slate-950'
-                  }`}
-                >
-                  <ArrowLeftRight className="h-4.5 w-4.5" />
-                  {target.pick.position > 11 ? 'Sub Into Starting XI' : 'Sub Off to Bench'}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setProjectionMode(true);
+          <PlayerH2HModal
+            open={true}
+            player={p}
+            teamsById={teamsById}
+            nextGw={bootstrap.nextGw}
+            squadActions={{
+              isStarter,
+              isCaptain: target.pick.isCaptain,
+              isViceCaptain: target.pick.isViceCaptain,
+              isNewTransfer: target.isNewTransfer,
+              removedPlayerName: target.removedPlayer?.webName,
+              onMakeCaptain: () => {
+                handleSetCaptain(target.pick.position, p);
+                setInspectedSlotPos(null);
+              },
+              onStartSub: () => {
+                setInspectedSlotPos(null);
+                handleStartSub(target.pick.position);
+              },
+              onRemoveAndReplace: () => {
+                setProjectionMode(true);
+                setInspectedSlotPos(null);
+                handleRemovePlayerFromPitch(target.pick.position, p);
+              },
+              onUndoTransfer: target.isNewTransfer && target.removedPlayer
+                ? () => {
                     setInspectedSlotPos(null);
-                    handleRemovePlayerFromPitch(target.pick.position, p);
-                  }}
-                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-rose-500 px-4 py-3 text-sm font-extrabold text-white active:scale-[0.98] transition-transform cursor-pointer"
-                >
-                  <Trash2 className="h-4.5 w-4.5" />
-                  Remove &amp; Search Replacement
-                </button>
-
-                {target.isNewTransfer && target.removedPlayer && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setInspectedSlotPos(null);
-                      handleRestoreSlot(target.pick.position);
-                    }}
-                    className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-2xl border border-slate-700 bg-slate-900 px-4 py-2.5 text-xs font-bold text-amber-300 active:scale-[0.98] cursor-pointer"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Undo Transfer (Restore {target.removedPlayer.webName})
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
+                    handleRestoreSlot(target.pick.position);
+                  }
+                : undefined,
+            }}
+            onClose={() => setInspectedSlotPos(null)}
+          />
         );
       })()}
 
       {/* SEARCH & BRING IN PLAYER MODAL (Native Bottom Sheet on Mobile, Centered Dialog on Desktop) */}
       {pickerSlotPos !== null && activePickerOverride && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
-          onClick={() => setPickerSlotPos(null)}
-        >
+      <div
+        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/75 backdrop-blur-sm p-0 sm:p-4"
+        onClick={() => {
+          setPickerH2hCandidate(null);
+          setPickerSlotPos(null);
+        }}
+      >
           <div
             className="mobile-sheet-enter w-full max-w-2xl rounded-t-3xl sm:rounded-2xl border-t sm:border border-slate-700 bg-[#0D1526] shadow-2xl overflow-hidden flex flex-col max-h-[90vh] sm:max-h-[86vh]"
             onClick={(e) => e.stopPropagation()}
@@ -2673,7 +2790,10 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => setPickerSlotPos(null)}
+                onClick={() => {
+                  setPickerH2hCandidate(null);
+                  setPickerSlotPos(null);
+                }}
                 aria-label="Close player picker"
                 className="flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-xl sm:rounded-lg border border-slate-800 sm:border-transparent bg-slate-900 sm:bg-transparent text-slate-300 sm:text-slate-400 hover:bg-slate-800 hover:text-white active:scale-95 shrink-0 cursor-pointer"
               >
@@ -2789,11 +2909,15 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                       key={cand.id}
                       className="flex items-center justify-between gap-2 px-4 sm:px-5 py-3 sm:py-2.5 hover:bg-slate-800/40"
                     >
-                      <div className="flex items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setPickerH2hCandidate(cand)}
+                        className="flex items-center gap-2 min-w-0 text-left group/cand cursor-pointer"
+                      >
                         <TeamNewsBadge player={cand} compact />
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span className="text-sm font-bold text-white truncate">
+                            <span className="text-sm font-bold text-white group-hover/cand:text-emerald-300 transition-colors truncate">
                               {cand.webName}
                             </span>
                             <SetPieceBadges player={cand} />
@@ -2808,9 +2932,9 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                             )}
                           </p>
                         </div>
-                      </div>
+                      </button>
 
-                      <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+                      <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                         {nextFix && (
                           <div className="hidden xs:block sm:block">
                             <FdrBadge
@@ -2823,7 +2947,7 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
                           </div>
                         )}
 
-                        <div className="text-right font-mono tabular-nums min-w-[54px] sm:min-w-[60px]">
+                        <div className="text-right font-mono tabular-nums min-w-[48px] sm:min-w-[56px]">
                           <div className="text-xs font-extrabold text-sky-400">
                             {formatPointsRange(cand.xPts)} xP
                           </div>
@@ -2840,11 +2964,34 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
 
                         <button
                           type="button"
-                          onClick={() => handleBringInPlayer(cand)}
-                          className="min-h-[40px] sm:min-h-0 rounded-xl sm:rounded-lg bg-emerald-400 sm:bg-emerald-500 hover:bg-emerald-400 px-3.5 sm:px-3 py-2 sm:py-1.5 text-xs font-extrabold text-slate-950 transition-all active:scale-95 whitespace-nowrap cursor-pointer"
+                          onClick={() => setPickerH2hCandidate(cand)}
+                          title={`Compare ${cand.webName} Head-to-Head`}
+                          className="inline-flex min-h-[40px] sm:min-h-0 items-center justify-center gap-1 rounded-xl sm:rounded-lg border border-sky-500/40 bg-sky-500/12 hover:bg-sky-500/25 px-2.5 py-2 sm:py-1.5 text-xs font-bold text-sky-300 transition-colors whitespace-nowrap active:scale-95 cursor-pointer"
                         >
-                          Bring In
+                          <Swords className="h-3.5 w-3.5 shrink-0" />
+                          <span>H2H</span>
                         </button>
+
+                        {(() => {
+                          const clubLimitReached = (activeClubCounts.get(cand.teamId) ?? 0) >= 3;
+                          return (
+                            <button
+                              type="button"
+                              disabled={clubLimitReached}
+                              onClick={() => {
+                                setPickerH2hCandidate(null);
+                                handleBringInPlayer(cand);
+                              }}
+                              className={`min-h-[40px] sm:min-h-0 rounded-xl sm:rounded-lg px-3 sm:px-3 py-2 sm:py-1.5 text-xs font-extrabold transition-all whitespace-nowrap ${
+                                clubLimitReached
+                                  ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                                  : 'bg-emerald-400 sm:bg-emerald-500 hover:bg-emerald-400 text-slate-950 active:scale-95 cursor-pointer'
+                              }`}
+                            >
+                              {clubLimitReached ? '3/3 Club' : isManualBuilderMode ? 'Select' : 'Bring In'}
+                            </button>
+                          );
+                        })()}
                       </div>
                     </div>
                   );
@@ -2872,6 +3019,31 @@ export const MySquadView: React.FC<MySquadViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* TRANSFER PICKER HEAD-TO-HEAD COMPARISON MODAL (Stacks cleanly over Picker at z-60) */}
+      {pickerSlotPos !== null && pickerH2hCandidate && (
+        <PlayerH2HModal
+          open={true}
+          player={pickerH2hCandidate}
+          compareWithPlayer={activePickerOriginalPlayer}
+          teamsById={teamsById}
+          nextGw={bootstrap.nextGw}
+          confirmTransferDisabled={(activeClubCounts.get(pickerH2hCandidate.teamId) ?? 0) >= 3}
+          confirmTransferLabel={
+            (activeClubCounts.get(pickerH2hCandidate.teamId) ?? 0) >= 3
+              ? '3/3 Club Limit Reached'
+              : isManualBuilderMode
+              ? `Select ${pickerH2hCandidate.webName}`
+              : `Confirm Bring In (${pickerH2hCandidate.webName})`
+          }
+          onConfirmTransfer={() => {
+            const chosen = pickerH2hCandidate;
+            setPickerH2hCandidate(null);
+            handleBringInPlayer(chosen);
+          }}
+          onClose={() => setPickerH2hCandidate(null)}
+        />
       )}
     </div>
   );

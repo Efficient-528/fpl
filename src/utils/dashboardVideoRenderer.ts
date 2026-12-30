@@ -1,7 +1,7 @@
 export interface DashboardTourChapter {
   id: number;
   short: string;
-  navIndex: number; // 0=My Squad, 1=Live BPS, 2=AI Planner, 3=Transfer Sim, 4=Scout & Prices, 5=Mini-Leagues, 6=FPL Copilot, 7=Guide
+  navIndex: number; // 0=My Squad, 1=Live BPS, 2=AI & Chip Adviser, 3=Mini-Leagues, 4=FPL Copilot
   startFrac: number;
   endFrac: number;
   callout: string;
@@ -42,7 +42,7 @@ export const DASHBOARD_TOUR_CHAPTERS: readonly DashboardTourChapter[] = [
   },
   {
     id: 5,
-    short: 'AI Planner',
+    short: 'AI & Chips',
     navIndex: 2,
     startFrac: 0.44,
     endFrac: 0.57,
@@ -50,27 +50,27 @@ export const DASHBOARD_TOUR_CHAPTERS: readonly DashboardTourChapter[] = [
   },
   {
     id: 6,
-    short: 'Transfer Sim',
-    navIndex: 3,
+    short: 'Pitch Edits',
+    navIndex: 0,
     startFrac: 0.57,
     endFrac: 0.68,
-    callout: 'Interactive -4 Hit Payback simulator & 5-GW net gain curve',
+    callout: 'Interactive pitch transfers, -4 Hit Payback & 5-GW net gain curve',
   },
   {
     id: 7,
-    short: 'Price Radar',
-    navIndex: 4,
+    short: 'Best XI AI',
+    navIndex: 2,
     startFrac: 0.68,
     endFrac: 0.79,
-    callout: 'Overnight Price Rise & Fall radar + differential xGI screener',
+    callout: '3-Option Best XI optimizer & fixture-adjusted xPts targets',
   },
   {
     id: 8,
     short: 'Rivals & AI',
-    navIndex: 5,
+    navIndex: 3,
     startFrac: 0.79,
     endFrac: 0.90,
-    callout: 'Mini-League Rival Spy, Effective Ownership & Gemini FPL Copilot',
+    callout: 'Mini-League Rival Spy, Effective Ownership & FPL Copilot',
   },
   {
     id: 9,
@@ -100,12 +100,9 @@ export interface DashboardRenderParams {
 const SIDEBAR_NAV = [
   { id: 'squad', label: 'My Squad', short: 'Squad', glyph: 'XI' },
   { id: 'live', label: 'Live BPS', short: 'Live', glyph: 'BP' },
-  { id: 'ai', label: 'AI Planner', short: 'AI', glyph: 'AI' },
-  { id: 'sim', label: 'Transfer Sim', short: 'Sim', glyph: '⇄' },
-  { id: 'scout', label: 'Scout & Prices', short: 'Scout', glyph: '£' },
+  { id: 'ai', label: 'AI & Chip Adviser', short: 'AI/Chips', glyph: 'AI' },
   { id: 'leagues', label: 'Mini-Leagues', short: 'Leagues', glyph: '★' },
-  { id: 'copilot', label: 'FPL Copilot', short: 'More', glyph: '✦' },
-  { id: 'guide', label: 'Guide & App', short: 'Guide', glyph: '?' },
+  { id: 'copilot', label: 'FPL Copilot', short: 'Copilot', glyph: '✦' },
 ] as const;
 
 function clamp01(v: number): number {
@@ -242,9 +239,9 @@ export function renderRealDashboardTourFrame(params: DashboardRenderParams): voi
   const localP = clamp01(localT / sceneDur);
   const enterP = easeOutCubic(localT / 0.45);
 
-  // In Chapter 8 (Rivals & AI), switch from Mini-Leagues (nav 5) to FPL Copilot (nav 6) at midpoint
+  // In Chapter 8 (Rivals & AI), switch from Mini-Leagues (nav 3) to FPL Copilot (nav 4) at midpoint
   const isCopilotSubscene = chapter.id === 8 && localP >= 0.48;
-  const activeNavIdx = isCopilotSubscene ? 6 : chapter.navIndex;
+  const activeNavIdx = isCopilotSubscene ? 4 : chapter.navIndex;
   const cleanTeam = teamName.trim() || 'Oracle XI';
   const cleanId = sampleFplId.replace(/[^\d]/g, '') || '4829103';
 
@@ -455,18 +452,18 @@ export function renderRealDashboardTourFrame(params: DashboardRenderParams): voi
     ctx.font = '600 13px "Inter", system-ui, sans-serif';
     ctx.fillText('Menu', w - 60, 38);
 
-    // Fixed Bottom 7-Tab Mobile Bar
+    // Fixed Bottom 5-Tab Mobile Bar
     const botY = h - 82;
     ctx.fillStyle = '#080D19';
     ctx.fillRect(0, botY, w, 82);
     ctx.fillStyle = 'rgba(30, 41, 59, 0.95)';
     ctx.fillRect(0, botY, w, 1.5);
 
-    const mobTabs = SIDEBAR_NAV.slice(0, 7);
+    const mobTabs = SIDEBAR_NAV;
     const tabW = w / mobTabs.length;
     mobTabs.forEach((tab, idx) => {
       const tx = idx * tabW + tabW / 2;
-      const isAct = idx === Math.min(activeNavIdx, 6);
+      const isAct = idx === Math.min(activeNavIdx, mobTabs.length - 1);
       navTargets.push({ x: tx, y: botY + 38 });
 
       ctx.fillStyle = isAct ? 'rgba(16, 185, 129, 0.18)' : 'transparent';
@@ -680,11 +677,11 @@ export function renderRealDashboardTourFrame(params: DashboardRenderParams): voi
 
   // === CHAPTER 2: REAL MY SQUAD PITCH + 4-COLUMN BENCH ===
   else if (chapter.id === 2 || chapter.id === 9) {
-    // Sub-tabs bar: Pitch | List | Pre-Deadline | History
-    const subTabs = ['Pitch View', 'List View', 'Pre-Deadline Check', 'Rank History'];
+    // Sub-tabs bar: Pitch | Pre-Deadline | History
+    const subTabs = ['Pitch View', 'Pre-Deadline Check', 'Rank History'];
     const stY = contentY;
     subTabs.forEach((lbl, idx) => {
-      const tw = isVertical ? (mainW - 18) / 4 : 148;
+      const tw = isVertical ? (mainW - 12) / 3 : 168;
       const tx = mainX + idx * (tw + 6);
       const isA = idx === 0;
       ctx.fillStyle = isA ? '#10b981' : '#0E1629';
@@ -901,11 +898,11 @@ export function renderRealDashboardTourFrame(params: DashboardRenderParams): voi
 
   // === CHAPTER 3: PRE-DEADLINE AUDIT & 1-CLICK OPTIMAL BENCH ===
   else if (chapter.id === 3) {
-    const subTabs = ['Pitch View', 'List View', 'Pre-Deadline Check', 'Rank History'];
+    const subTabs = ['Pitch View', 'Pre-Deadline Check', 'Rank History'];
     subTabs.forEach((lbl, idx) => {
-      const tw = isVertical ? (mainW - 18) / 4 : 148;
+      const tw = isVertical ? (mainW - 12) / 3 : 168;
       const tx = mainX + idx * (tw + 6);
-      const isA = idx === 2;
+      const isA = idx === 1;
       ctx.fillStyle = isA ? '#10b981' : '#0E1629';
       rr(ctx, tx, contentY, tw, 34, 8);
       ctx.fill();

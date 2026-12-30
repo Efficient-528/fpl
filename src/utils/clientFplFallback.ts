@@ -1,4 +1,3 @@
-import { buildFallbackManagerProfile } from '../data/fallbackFplData.ts';
 import { computeFreeTransfersFromHistory, deriveSeasonLabel } from './fplEngine.ts';
 import type {
   BootstrapPayload,
@@ -11,6 +10,7 @@ import type {
   ManagerProfile,
   MiniLeagueData,
   Position,
+  SquadPick,
 } from '../types/fpl.ts';
 
 const FPL_API_BASE = 'https://fantasy.premierleague.com/api';
@@ -111,10 +111,13 @@ function parseClassicLeagues(entry: Record<string, unknown>): ManagerLeagueSumma
 
 export async function lookupManagerProfileWithFallback(
   managerId: number,
-  options: { previewOnly?: boolean; currentGw?: number } = {}
+  options: { previewOnly?: boolean; currentGw?: number; force?: boolean } = {}
 ): Promise<ManagerProfile> {
-  const { previewOnly = false, currentGw = 29 } = options;
-  const query = previewOnly ? '?preview=1' : '';
+  const { previewOnly = false, currentGw = 18, force = false } = options;
+  const qs = new URLSearchParams();
+  if (previewOnly) qs.set('preview', '1');
+  if (force) qs.set('force', '1');
+  const query = qs.toString() ? `?${qs.toString()}` : '';
 
   // Tier 1: Try our Express backend first (fast cached direct/server-relay path)
   let serverErrMsg: string | null = null;
@@ -155,17 +158,25 @@ export async function lookupManagerProfileWithFallback(
 
     const allLeagues = parseClassicLeagues(entry);
     const primaryLeague = allLeagues.find((l) => l.leagueType === 'private') ?? allLeagues[0];
-    const fallbackProfile = buildFallbackManagerProfile(managerId);
+    const emptyMiniLeague: MiniLeagueData = {
+      id: 0,
+      name: 'No Mini-League Joined Yet',
+      managerCount: 0,
+      rivals: [],
+    };
     const officialManagerName =
       `${String(entry.player_first_name ?? '')} ${String(entry.player_last_name ?? '')}`.trim() ||
       `Manager #${managerId}`;
     const officialTeamName = String(entry.name ?? `FPL Squad #${managerId}`).trim();
     const regionName = String(entry.player_region_name ?? '').trim();
+    const startedEvent = Math.max(1, Number(entry.started_event ?? 1) || 1);
+    const entryCurrentEvent = Number(entry.current_event ?? 0) || 0;
 
     const rawPreviewVal = Number(entry.last_deadline_value ?? 1000);
     const rawPreviewBank = Number(entry.last_deadline_bank ?? 0);
 
     if (previewOnly) {
+      const previewAwaitingDeadline = entryCurrentEvent > 0 && startedEvent > entryCurrentEvent;
       return {
         id: Number(entry.id),
         managerName: officialManagerName,
@@ -179,7 +190,7 @@ export async function lookupManagerProfileWithFallback(
         bank: Number((rawPreviewBank / 10).toFixed(1)),
         freeTransfers: 1,
         activeChip: null,
-        picks: fallbackProfile.picks,
+        picks: [],
         miniLeague: primaryLeague
           ? {
               id: primaryLeague.id,
@@ -187,36 +198,58 @@ export async function lookupManagerProfileWithFallback(
               managerCount: primaryLeague.entryCount ?? 0,
               rivals: [],
             }
-          : fallbackProfile.miniLeague,
+          : emptyMiniLeague,
         leagues: allLeagues,
         isLiveSynced: true,
+        startedEvent,
+        picksEvent: null,
+        picksStatus: previewAwaitingDeadline ? 'awaiting_first_deadline' : undefined,
       };
     }
 
-    // Full squad hydration from user's own IP
-    const targetGw = Number(entry.current_event) > 0 ? Number(entry.current_event) : currentGw;
+    // Full squad hydration from user's own IP (respecting startedEvent)
+    const activeGw = entryCurrentEvent > 0 ? entryCurrentEvent : currentGw;
     let picksPayload: {
       active_chip?: string | null;
       entry_history?: Record<string, unknown>;
       picks?: Array<Record<string, unknown>>;
     } | null = null;
+    let resolvedPicksGw: number | null = null;
+    let sawNon404PicksError = false;
 
-    const gwAttempts = targetGw > 1 ? [targetGw, targetGw - 1] : [targetGw];
-    for (const gw of gwAttempts) {
+    const gwSet = new Set<number>();
+    const addAttemptGw = (gw: number) => {
+      if (Number.isFinite(gw) && gw >= startedEvent && gw >= 1 && gw <= 38) {
+        gwSet.add(Math.trunc(gw));
+      }
+    };
+    addAttemptGw(currentGw);
+    addAttemptGw(entryCurrentEvent);
+    if (startedEvent >= activeGw - 1) {
+      addAttemptGw(startedEvent);
+    }
+    addAttemptGw(currentGw - 1);
+    addAttemptGw(entryCurrentEvent - 1);
+
+    for (const gw of Array.from(gwSet)) {
       try {
-        picksPayload = (await fetchFplJsonViaClientRelay(
+        const candidatePayload = (await fetchFplJsonViaClientRelay(
           `/entry/${managerId}/event/${gw}/picks/`,
-          9000
+          9500
         )) as {
           active_chip?: string | null;
           entry_history?: Record<string, unknown>;
           picks?: Array<Record<string, unknown>>;
         };
-        if (Array.isArray(picksPayload.picks) && picksPayload.picks.length > 0) {
+        if (Array.isArray(candidatePayload.picks) && candidatePayload.picks.length === 15) {
+          picksPayload = candidatePayload;
+          resolvedPicksGw = gw;
           break;
         }
-      } catch {
-        // Try previous GW
+      } catch (err) {
+        if (!(err instanceof FplNotFoundError)) {
+          sawNon404PicksError = true;
+        }
       }
     }
 
@@ -236,7 +269,7 @@ export async function lookupManagerProfileWithFallback(
           managerCount: primaryLeague.entryCount ?? 0,
           rivals: [],
         }
-      : fallbackProfile.miniLeague;
+      : emptyMiniLeague;
 
     if (primaryLeague) {
       try {
@@ -255,43 +288,76 @@ export async function lookupManagerProfileWithFallback(
     const rawBank = Number(eh.bank ?? entry.last_deadline_bank ?? 0);
 
     let syncedFreeTransfers = 1;
+    let historyRowsCount = 0;
+    let previousOverallRank: number | null = null;
     try {
       const rawHist = (await fetchFplJsonViaClientRelay(`/entry/${managerId}/history/`, 9000)) as {
         current?: Array<Record<string, unknown>>;
         chips?: Array<{ event: number; name: string }>;
       };
-      if (Array.isArray(rawHist.current) && rawHist.current.length > 0) {
-        syncedFreeTransfers = computeFreeTransfersFromHistory(
-          rawHist.current.map((row) => ({
-            event: Number(row.event),
-            event_transfers: Number(row.event_transfers ?? 0),
-            event_transfers_cost: Number(row.event_transfers_cost ?? 0),
-          })),
-          rawHist.chips ?? [],
-          Number(entry.started_event ?? 1)
-        );
+      if (Array.isArray(rawHist.current)) {
+        const rows = rawHist.current;
+        historyRowsCount = rows.length;
+        if (rows.length >= 2) {
+          const prevRank = Number(rows[rows.length - 2].overall_rank ?? 0);
+          if (Number.isFinite(prevRank) && prevRank > 0) {
+            previousOverallRank = prevRank;
+          }
+        }
+        if (rows.length > 0) {
+          syncedFreeTransfers = computeFreeTransfersFromHistory(
+            rows.map((row) => ({
+              event: Number(row.event),
+              event_transfers: Number(row.event_transfers ?? 0),
+              event_transfers_cost: Number(row.event_transfers_cost ?? 0),
+            })),
+            rawHist.chips ?? [],
+            startedEvent
+          );
+        }
       }
     } catch {
       // Keep default 1 FT if history endpoint is unavailable
     }
+
+    const hasOfficialPicks = picks.length === 15;
+    const isAwaitingFirstDeadline =
+      !hasOfficialPicks &&
+      (startedEvent > activeGw || (!sawNon404PicksError && historyRowsCount === 0));
+    const picksStatus: ManagerProfile['picksStatus'] = hasOfficialPicks
+      ? 'synced'
+      : isAwaitingFirstDeadline
+      ? 'awaiting_first_deadline'
+      : 'unavailable';
+    const picksNotice = hasOfficialPicks
+      ? undefined
+      : isAwaitingFirstDeadline
+      ? `${officialTeamName} joins in Gameweek ${startedEvent}. Official Fantasy Premier League keeps new squads private until the GW ${startedEvent} deadline passes. Pick your exact 15 players below right now, or tap Sync Live once GW ${startedEvent} locks.`
+      : `Official Premier League did not return ${officialTeamName}'s 15-player squad right now. Tap Retry Live Sync to fetch your team.`;
+
+    const currentOverallRank = Number(eh.overall_rank ?? entry.summary_overall_rank ?? 0);
 
     return {
       id: Number(entry.id),
       managerName: officialManagerName,
       teamName: officialTeamName,
       regionName: regionName || undefined,
-      overallRank: Number(eh.overall_rank ?? entry.summary_overall_rank ?? 0),
-      lastOverallRank: Number(entry.summary_overall_rank ?? eh.overall_rank ?? 0),
+      overallRank: currentOverallRank,
+      lastOverallRank: previousOverallRank ?? currentOverallRank,
       overallPoints: Number(eh.total_points ?? entry.summary_overall_points ?? 0),
       gameweekPoints: Number(eh.points ?? entry.summary_event_points ?? 0),
       teamValue: Number((rawTeamValue / 10).toFixed(1)),
       bank: Number((rawBank / 10).toFixed(1)),
       freeTransfers: syncedFreeTransfers,
       activeChip: picksPayload?.active_chip ?? null,
-      picks: picks.length > 0 ? picks : fallbackProfile.picks,
+      picks: hasOfficialPicks ? picks : [],
       miniLeague,
       leagues: allLeagues,
-      isLiveSynced: true,
+      isLiveSynced: hasOfficialPicks || isAwaitingFirstDeadline,
+      startedEvent,
+      picksEvent: resolvedPicksGw,
+      picksStatus,
+      picksNotice,
     };
   } catch (fallbackErr) {
     if (fallbackErr instanceof FplNotFoundError) {
@@ -604,8 +670,28 @@ export async function fetchManagerHistoryWithFallback(
 const MANAGER_CACHE_PREFIX = 'fpl_oracle_mgr_v1_';
 const BOOTSTRAP_CACHE_KEY = 'fpl_oracle_boot_v1';
 
+const LEGACY_FAKE_FALLBACK_IDS = new Set([
+  101, 102, 201, 202, 203, 204, 205, 301, 302, 303, 304, 305, 401, 402, 403,
+]);
+
+/**
+ * Detects poisoned legacy cached squads where offline hardcoded IDs (101, 201..205, 301..305, 401..403)
+ * were previously saved for teams whose live picks had not yet locked.
+ */
+export function hasLegacyFakeFallbackPicks(picks: SquadPick[] | undefined): boolean {
+  if (!Array.isArray(picks) || picks.length === 0) return false;
+  let matches = 0;
+  for (const p of picks) {
+    if (LEGACY_FAKE_FALLBACK_IDS.has(p.playerId)) matches += 1;
+  }
+  return matches >= 10;
+}
+
 export function saveCachedManager(profile: ManagerProfile): void {
   if (!profile.isLiveSynced || !profile.id) return;
+  if (hasLegacyFakeFallbackPicks(profile.picks)) return;
+  // Only persist manager cache when official picks are actually synced (avoid pinning empty pre-deadline state)
+  if (profile.picksStatus && profile.picksStatus !== 'synced') return;
   try {
     window.localStorage.setItem(`${MANAGER_CACHE_PREFIX}${profile.id}`, JSON.stringify(profile));
   } catch {
@@ -618,7 +704,12 @@ export function loadCachedManager(managerId: number): ManagerProfile | null {
     const raw = window.localStorage.getItem(`${MANAGER_CACHE_PREFIX}${managerId}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as ManagerProfile;
-    return parsed && parsed.id === managerId ? parsed : null;
+    if (!parsed || parsed.id !== managerId) return null;
+    if (hasLegacyFakeFallbackPicks(parsed.picks)) {
+      window.localStorage.removeItem(`${MANAGER_CACHE_PREFIX}${managerId}`);
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }

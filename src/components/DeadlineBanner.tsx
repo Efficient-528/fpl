@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowRight, Bell, BellRing, BookOpen, ChevronDown, Clock, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Bell, BellRing, ChevronDown, Clock, ShieldCheck } from 'lucide-react';
 import type { BootstrapPayload, FPLPlayer, ManagerProfile } from '../types/fpl.ts';
 import { formatLocalDeadline } from '../utils/locale.ts';
 
@@ -7,8 +7,7 @@ interface DeadlineBannerProps {
   bootstrap: BootstrapPayload;
   manager: ManagerProfile;
   playersById: Map<number, FPLPlayer>;
-  onJumpToSim: () => void;
-  onOpenScoringRules?: () => void;
+  onJumpToSquad: () => void;
 }
 
 type ReminderKey = '24h' | '2h' | '30m';
@@ -60,8 +59,7 @@ export const DeadlineBanner: React.FC<DeadlineBannerProps> = ({
   bootstrap,
   manager,
   playersById,
-  onJumpToSim,
-  onOpenScoringRules,
+  onJumpToSquad,
 }) => {
   const targetTs = useMemo(() => getNextTargetTimestamp(bootstrap), [bootstrap]);
   const [remainingMs, setRemainingMs] = useState(() => Math.max(0, targetTs - Date.now()));
@@ -214,7 +212,7 @@ export const DeadlineBanner: React.FC<DeadlineBannerProps> = ({
             </div>
             <button
               type="button"
-              onClick={onJumpToSim}
+              onClick={onJumpToSquad}
               className="inline-flex h-7 items-center gap-1 rounded-lg bg-amber-400 px-2.5 text-[11px] font-bold text-slate-950 whitespace-nowrap shrink-0 active:scale-95 cursor-pointer"
             >
               Fix
@@ -259,16 +257,6 @@ export const DeadlineBanner: React.FC<DeadlineBannerProps> = ({
                 })}
               </div>
             </div>
-            {onOpenScoringRules && (
-              <button
-                type="button"
-                onClick={onOpenScoringRules}
-                className="flex h-10 w-full items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900/90 text-xs font-semibold text-slate-200 active:scale-[0.98] cursor-pointer"
-              >
-                <BookOpen className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                Open FPL Points &amp; Scoring Guide
-              </button>
-            )}
           </div>
         )}
       </div>
@@ -330,17 +318,6 @@ export const DeadlineBanner: React.FC<DeadlineBannerProps> = ({
               );
             })}
           </div>
-
-          {onOpenScoringRules && (
-            <button
-              type="button"
-              onClick={onOpenScoringRules}
-              className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900/90 hover:border-emerald-500/50 hover:text-emerald-300 px-2.5 py-1 text-[11px] font-medium text-slate-300 transition-colors whitespace-nowrap cursor-pointer"
-            >
-              <BookOpen className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-              Points Guide
-            </button>
-          )}
         </div>
 
         {/* Automatic Deadline-Day Squad Injury Alert */}
@@ -363,10 +340,10 @@ export const DeadlineBanner: React.FC<DeadlineBannerProps> = ({
             </div>
             <button
               type="button"
-              onClick={onJumpToSim}
+              onClick={onJumpToSquad}
               className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 px-2.5 py-1 text-xs font-semibold text-amber-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Fix in Sim
+              Fix on Pitch
               <ArrowRight className="h-3 w-3" />
             </button>
           </div>

@@ -1,18 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  ArrowLeftRight,
-  BookOpen,
   Bot,
   CheckCircle2,
   Clapperboard,
   Clock,
+  CreditCard,
   Download,
+  FlaskConical,
   Gift,
   Lock,
   LogOut,
-  MoreHorizontal,
-  Search,
   Settings,
   ShieldCheck,
   Sparkles,
@@ -31,6 +29,7 @@ import {
 import { deriveSeasonLabel } from './utils/fplEngine.ts';
 import {
   fetchBootstrapWithFallback,
+  hasLegacyFakeFallbackPicks,
   loadCachedBootstrap,
   loadCachedManager,
   lookupLeagueWithFallback,
@@ -50,16 +49,12 @@ import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
 import { MySquadView } from './components/MySquadView.tsx';
 import { LiveBpsView } from './components/LiveBpsView.tsx';
 import { AiPlannerView } from './components/AiPlannerView.tsx';
-import { TransferSimView } from './components/TransferSimView.tsx';
-import { ScoutPricesView } from './components/ScoutPricesView.tsx';
 import { MiniLeaguesView } from './components/MiniLeaguesView.tsx';
 import { CopilotView } from './components/CopilotView.tsx';
 import { motion } from 'motion/react';
-import { GuideAndPwaView } from './components/GuideAndPwaView.tsx';
 import { UpgradeCheckoutModal } from './components/UpgradeCheckoutModal.tsx';
 import { LegalModal, type LegalDocType } from './components/LegalModal.tsx';
 import { AccountPrivacyModal } from './components/AccountPrivacyModal.tsx';
-import { ScoringRulesModal } from './components/ScoringRulesModal.tsx';
 import { DeadlineBanner } from './components/DeadlineBanner.tsx';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth } from './firebase.ts';
@@ -69,6 +64,7 @@ import {
   fetchUserConfirmedReceipt,
   loadLocalSavedProjectedSquad,
   resetOwnTrialForAdminTest,
+  saveUserPaystackReference,
   subscribeUserProfile,
 } from './services/firestoreService.ts';
 import { AuthGateView } from './components/AuthGateView.tsx';
@@ -91,6 +87,8 @@ const INITIAL_BOOTSTRAP: BootstrapPayload = {
 function AppShell() {
   const [activeTab, setActiveTab] = useState<TabId>('squad');
   const [bootstrap, setBootstrap] = useState<BootstrapPayload>(() => loadCachedBootstrap() ?? INITIAL_BOOTSTRAP);
+  const currentGwRef = useRef<number>(bootstrap.currentGw);
+  currentGwRef.current = bootstrap.currentGw;
   const nextGwRef = useRef<number>(bootstrap.nextGw);
   nextGwRef.current = bootstrap.nextGw;
   const [manager, setManager] = useState<ManagerProfile>(() => buildFallbackManagerProfile(123456));
@@ -102,7 +100,6 @@ function AppShell() {
   const [loadingLeague, setLoadingLeague] = useState(false);
   const [leagueError, setLeagueError] = useState<string | null>(null);
   const [moreDrawerOpen, setMoreDrawerOpen] = useState(false);
-  const [scoringRulesOpen, setScoringRulesOpen] = useState(false);
 
   // Permanent Firebase Auth + Firestore user state
   const [authLoading, setAuthLoading] = useState(true);
@@ -129,12 +126,23 @@ function AppShell() {
     }
   });
   const [adminTestGwOffset, setAdminTestGwOffset] = useState<number>(0);
-  const [adminInitialSection, setAdminInitialSection] = useState<AdminSection>('transfers');
+  const [adminInitialSection, setAdminInitialSection] = useState<AdminSection>('users');
+  const [paymentSimMode, setPaymentSimMode] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('fpl_oracle_payment_sim_v1') === 'on';
+    } catch {
+      return false;
+    }
+  });
+  const [simReceipt, setSimReceipt] = useState<PaymentReceipt | null>(null);
 
   const isAdmin = authUser?.role === 'admin';
+  const activePaymentSim = isAdmin && paymentSimMode;
   const isOwnerTestSandbox = isAdmin && adminTestMode;
   const effectiveNextGw = bootstrap.nextGw + (isOwnerTestSandbox ? adminTestGwOffset : 0);
-  const hasPaidPro = isOwnerTestSandbox ? false : Boolean(authUser?.isPro || proReceipt);
+  const hasPaidPro = isOwnerTestSandbox
+    ? Boolean(activePaymentSim && simReceipt)
+    : Boolean(authUser?.isPro || proReceipt || (activePaymentSim && simReceipt));
   const hasUsedTrial = Boolean(authUser?.trialUsed || authUser?.trialEndGw !== null);
   const trialStartGw = authUser?.trialStartGw ?? null;
   const trialEndGw = authUser?.trialEndGw ?? null;
@@ -196,13 +204,19 @@ function AppShell() {
     };
   }, [fetchBootstrap, isDashboardReady]);
 
-  // Auto-verify Paystack redirect callback (?reference=... or ?trxref=...)
+  // Auto-verify Paystack (?reference=... / ?trxref=...) or Lemon Squeezy (?ls_ref=...) redirect callback
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const ref = params.get('reference') || params.get('trxref');
-    if (!ref) return;
+    const lsRef = params.get('ls_ref');
+    const paystackRef = params.get('reference') || params.get('trxref');
+    if (!lsRef && !paystackRef) return;
 
-    fetch('/api/payments/paystack/verify', {
+    const endpoint = lsRef
+      ? '/api/payments/lemonsqueezy/verify'
+      : '/api/payments/paystack/verify';
+    const ref = lsRef || paystackRef;
+
+    fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reference: ref }),
@@ -221,19 +235,42 @@ function AppShell() {
       });
   }, []);
 
-  const handleLookupManager = useCallback(async (managerId: number) => {
+  // Ensure any real verified receipt (including hosted-checkout redirect returns) is persisted to the user's account
+  const persistedReceiptRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!authUser?.id || !proReceipt?.reference) return;
+    if (proReceipt.reference.startsWith('FPLO-SIM-')) return;
+    const key = `${authUser.id}:${proReceipt.reference}`;
+    if (persistedReceiptRef.current === key) return;
+    persistedReceiptRef.current = key;
+    saveUserPaystackReference(authUser.id, proReceipt.reference).catch(() => {
+      persistedReceiptRef.current = null;
+    });
+  }, [authUser?.id, proReceipt]);
+
+  const handleLookupManager = useCallback(async (managerId: number, force = false) => {
     setLoadingManager(true);
     setLookupError(null);
     try {
       const data = await lookupManagerProfileWithFallback(managerId, {
         previewOnly: false,
+        currentGw: currentGwRef.current,
+        force,
       });
-      setLiveManagerPicks(data.picks);
+      const validOfficialPicks =
+        data.picks.length === 15 && !hasLegacyFakeFallbackPicks(data.picks) ? data.picks : [];
+      setLiveManagerPicks(validOfficialPicks);
       const uid = auth.currentUser?.uid;
-      const saved = uid
+      const savedRaw = uid
         ? loadLocalSavedProjectedSquad(uid, data.id, nextGwRef.current)
         : null;
-      setManager(saved ? { ...data, picks: saved.picks } : data);
+      const saved =
+        savedRaw &&
+        savedRaw.picks.length === 15 &&
+        !hasLegacyFakeFallbackPicks(savedRaw.picks)
+          ? savedRaw
+          : null;
+      setManager(saved ? { ...data, picks: saved.picks } : { ...data, picks: validOfficialPicks });
       saveCachedManager(data);
     } catch (err) {
       setLookupError(
@@ -266,7 +303,7 @@ function AppShell() {
 
   const handleSyncLive = useCallback(async () => {
     await fetchBootstrap(true);
-    await handleLookupManager(manager.id);
+    await handleLookupManager(manager.id, true);
   }, [fetchBootstrap, handleLookupManager, manager.id]);
 
   const handleUpdatePicks = useCallback((picks: SquadPick[]) => {
@@ -283,13 +320,42 @@ function AppShell() {
     setUpgradeOpen(true);
   }, []);
 
-  const handleUnlockedPro = useCallback((receipt: PaymentReceipt) => {
-    setProReceipt(receipt);
-  }, []);
+  const handleUnlockedPro = useCallback(
+    (receipt: PaymentReceipt) => {
+      if (activePaymentSim && receipt.mode === 'test' && receipt.reference.startsWith('FPLO-SIM-')) {
+        setSimReceipt(receipt);
+        return;
+      }
+      setProReceipt(receipt);
+    },
+    [activePaymentSim]
+  );
 
   const handleCancelSubscription = useCallback(() => {
+    if (activePaymentSim && simReceipt) {
+      setSimReceipt(null);
+      return;
+    }
     setProReceipt(null);
-  }, []);
+  }, [activePaymentSim, simReceipt]);
+
+  const handleTogglePaymentSim = useCallback(
+    (nextVal: boolean, openCheckoutOnEnable = false) => {
+      if (!isAdmin) return;
+      setPaymentSimMode(nextVal);
+      setSimReceipt(null);
+      try {
+        window.localStorage.setItem('fpl_oracle_payment_sim_v1', nextVal ? 'on' : 'off');
+      } catch {
+        // ignore storage errors
+      }
+      if (nextVal && openCheckoutOnEnable) {
+        setLockedContext(null);
+        setUpgradeOpen(true);
+      }
+    },
+    [isAdmin]
+  );
 
   const handleStartFreeTrial = useCallback(async () => {
     if (!authUser || !canStartFreeTrial || startingTrial) return;
@@ -391,11 +457,17 @@ function AppShell() {
           const cached = loadCachedManager(profile.fplManagerId);
           if (cached) {
             setLiveManagerPicks(cached.picks);
-            const saved = loadLocalSavedProjectedSquad(
+            const savedRaw = loadLocalSavedProjectedSquad(
               fbUser.uid,
               cached.id,
               nextGwRef.current
             );
+            const saved =
+              savedRaw &&
+              savedRaw.picks.length === 15 &&
+              !hasLegacyFakeFallbackPicks(savedRaw.picks)
+                ? savedRaw
+                : null;
             setManager(saved ? { ...cached, picks: saved.picks } : cached);
           }
           handleLookupManager(profile.fplManagerId);
@@ -451,11 +523,6 @@ function AppShell() {
     [bootstrap.players]
   );
 
-  const ownedPlayerIds = useMemo(
-    () => new Set(manager.picks.map((p) => p.playerId)),
-    [manager.picks]
-  );
-
   const handleTeamConfirmed = useCallback(
     (updatedUser: AuthUser, profile: ManagerProfile) => {
       setAuthUser(updatedUser);
@@ -485,12 +552,9 @@ function AppShell() {
   }> = [
     { id: 'squad', label: 'My Squad', shortLabel: 'Squad', icon: Users, primaryMobile: true },
     { id: 'live', label: 'Live BPS', shortLabel: 'Live', icon: Activity, primaryMobile: true },
-    { id: 'sim', label: 'Transfer Sim', shortLabel: 'Sim', icon: ArrowLeftRight, primaryMobile: true },
     { id: 'ai', label: 'AI & Chip Adviser', shortLabel: 'AI/Chips', icon: Sparkles, primaryMobile: true },
-    { id: 'scout', label: 'Scout & Prices', shortLabel: 'Scout', icon: Search, primaryMobile: false },
-    { id: 'leagues', label: 'Mini-Leagues', shortLabel: 'Leagues', icon: Trophy, primaryMobile: false },
-    { id: 'copilot', label: 'FPL Copilot', shortLabel: 'Copilot', icon: Bot, primaryMobile: false },
-    { id: 'guide', label: 'Guide & App', shortLabel: 'Guide', icon: BookOpen, primaryMobile: false },
+    { id: 'leagues', label: 'Mini-Leagues', shortLabel: 'Leagues', icon: Trophy, primaryMobile: true },
+    { id: 'copilot', label: 'FPL Copilot', shortLabel: 'Copilot', icon: Bot, primaryMobile: true },
     ...(isAdmin
       ? [{ id: 'admin' as TabId, label: 'Admin Panel', shortLabel: 'Admin', icon: ShieldCheck, primaryMobile: false }]
       : []),
@@ -584,17 +648,8 @@ function AppShell() {
           })}
         </nav>
 
-        {/* Bottom Sidebar: Scoring Guide + PWA Quick Install + Upgrade CTA */}
+        {/* Bottom Sidebar: PWA Quick Install + Upgrade CTA */}
         <div className="border-t border-slate-800/80 p-3.5 space-y-2.5">
-          <button
-            type="button"
-            onClick={() => setScoringRulesOpen(true)}
-            className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/75 hover:border-emerald-500/45 hover:bg-slate-900 hover:text-emerald-300 px-3 py-2 text-xs font-medium text-slate-200 transition-colors cursor-pointer"
-          >
-            <BookOpen className="h-3.5 w-3.5 text-emerald-400" />
-            FPL Points &amp; Scoring Guide
-          </button>
-
           {!isInstalled && isInstallable && (
             <button
               type="button"
@@ -788,11 +843,36 @@ function AppShell() {
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => handleTogglePaymentSim(!paymentSimMode, !paymentSimMode)}
+                  className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    activePaymentSim
+                      ? 'border-violet-400/60 bg-violet-500/25 text-violet-100 hover:bg-violet-500/35'
+                      : 'border-slate-700 bg-slate-900/90 text-slate-200 hover:bg-slate-800'
+                  }`}
+                >
+                  <FlaskConical className="h-3.5 w-3.5 text-violet-300" />
+                  {activePaymentSim ? 'Payment Sim: ON' : 'Turn On Payment Sim'}
+                </button>
+                {activePaymentSim && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLockedContext(null);
+                      setUpgradeOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-sky-400/45 bg-sky-500/15 hover:bg-sky-500/25 px-2.5 py-1 text-[11px] font-semibold text-sky-200 whitespace-nowrap cursor-pointer"
+                  >
+                    <CreditCard className="h-3.5 w-3.5" />
+                    Test Checkout
+                  </button>
+                )}
+                <button
+                  type="button"
                   onClick={() => {
                     setAdminInitialSection('promo');
                     setActiveTab('admin');
                   }}
-                  className="inline-flex items-center gap-1 rounded-md border border-emerald-400/45 bg-emerald-500/15 hover:bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-md border border-emerald-400/45 bg-emerald-500/15 hover:bg-emerald-500/25 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 whitespace-nowrap cursor-pointer"
                 >
                   <Clapperboard className="h-3.5 w-3.5" />
                   Promo Reel Maker
@@ -849,8 +929,7 @@ function AppShell() {
               bootstrap={bootstrap}
               manager={manager}
               playersById={playersById}
-              onJumpToSim={() => setActiveTab('sim')}
-              onOpenScoringRules={() => setScoringRulesOpen(true)}
+              onJumpToSquad={() => setActiveTab('squad')}
             />
           </div>
 
@@ -987,7 +1066,6 @@ function AppShell() {
                 onLookupManager={handleLookupManager}
                 onSyncLive={handleSyncLive}
                 onUpdatePicks={handleUpdatePicks}
-                onOpenSim={() => setActiveTab('sim')}
               />
             )}
 
@@ -1010,28 +1088,6 @@ function AppShell() {
                 isPro={isPro}
                 onRequestPro={handleRequestPro}
                 onSyncLive={handleSyncLive}
-              />
-            )}
-
-            {activeTab === 'sim' && (
-              <TransferSimView
-                bootstrap={bootstrap}
-                manager={manager}
-                playersById={playersById}
-                teamsById={teamsById}
-                isPro={isPro}
-                onRequestPro={handleRequestPro}
-              />
-            )}
-
-            {activeTab === 'scout' && (
-              <ScoutPricesView
-                bootstrap={bootstrap}
-                teamsById={teamsById}
-                ownedPlayerIds={ownedPlayerIds}
-                userBank={manager.bank}
-                isPro={isPro}
-                onRequestPro={handleRequestPro}
               />
             )}
 
@@ -1058,10 +1114,6 @@ function AppShell() {
                 isPro={isPro}
                 onRequestPro={handleRequestPro}
               />
-            )}
-
-            {activeTab === 'guide' && (
-              <GuideAndPwaView onOpenUpgrade={handleOpenUpgradeFromSidebar} />
             )}
 
             {activeTab === 'admin' && isAdmin && (
@@ -1117,7 +1169,7 @@ function AppShell() {
         </main>
       </div>
 
-      {/* MOBILE FIXED 5-TAB THUMB DOCK (< 768px) */}
+      {/* MOBILE FIXED 5-TAB THUMB DOCK (< 768px) — All 5 Core Sections 1 Tap Away */}
       <nav
         aria-label="Mobile navigation"
         className="md:hidden fixed bottom-0 inset-x-0 z-50 border-t border-slate-800/95 bg-[#070C18]/95 backdrop-blur-xl px-2 pt-1.5 pb-safe shadow-[0_-10px_30px_-10px_rgba(0,0,0,0.85)]"
@@ -1155,52 +1207,17 @@ function AppShell() {
               </button>
             );
           })}
-
-          {/* More Drawer Trigger (Scout, Mini-Leagues, Copilot, Guide, Scoring Rules & Account) */}
-          {(() => {
-            const moreActive =
-              moreDrawerOpen ||
-              activeTab === 'scout' ||
-              activeTab === 'leagues' ||
-              activeTab === 'copilot' ||
-              activeTab === 'guide' ||
-              activeTab === 'admin';
-            return (
-              <button
-                type="button"
-                onClick={() => setMoreDrawerOpen((v) => !v)}
-                aria-expanded={moreDrawerOpen}
-                className={`relative flex min-h-[48px] flex-col items-center justify-center rounded-xl px-1 py-1.5 transition-all active:scale-95 cursor-pointer ${
-                  moreActive
-                    ? 'bg-sky-500/14 text-sky-300'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {moreActive && (
-                  <span className="absolute top-0.5 h-0.5 w-6 rounded-full bg-sky-400" />
-                )}
-                <MoreHorizontal className={`h-5 w-5 ${moreActive ? 'text-sky-400' : ''}`} />
-                <span
-                  className={`mt-1 text-[11px] leading-none ${
-                    moreActive ? 'font-bold text-sky-300' : 'font-medium'
-                  }`}
-                >
-                  More
-                </span>
-              </button>
-            );
-          })()}
         </div>
       </nav>
 
-      {/* MOBILE "MORE" NATIVE BOTTOM SHEET */}
+      {/* MOBILE ACCOUNT & PRO MENU SHEET */}
       {moreDrawerOpen && (
         <div
           className="md:hidden fixed inset-0 z-50 flex items-end bg-black/75 backdrop-blur-sm"
           onClick={() => setMoreDrawerOpen(false)}
         >
           <div
-            className="mobile-sheet-enter w-full max-h-[88vh] overflow-y-auto rounded-t-3xl border-t border-slate-700/90 bg-[#0B1222] px-4 pt-3 pb-safe shadow-2xl space-y-3.5"
+            className="mobile-sheet-enter w-full max-h-[85vh] overflow-y-auto rounded-t-3xl border-t border-slate-700/90 bg-[#0B1222] px-4 pt-3 pb-safe shadow-2xl space-y-3.5"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Native Drag Handle */}
@@ -1213,7 +1230,10 @@ function AppShell() {
                   {manager.teamName}
                 </p>
                 <p className="font-mono text-[11px] text-slate-400 tabular-nums truncate">
-                  OR #{manager.overallRank.toLocaleString()} · £{manager.bank.toFixed(1)}m ITB · {manager.freeTransfers} FT
+                  {manager.overallRank > 0
+                    ? `OR #${manager.overallRank.toLocaleString()}`
+                    : `Starts GW ${manager.startedEvent ?? bootstrap.nextGw}`}{' '}
+                  · £{manager.bank.toFixed(1)}m ITB · {manager.freeTransfers} FT
                 </p>
               </div>
               <button
@@ -1226,116 +1246,19 @@ function AppShell() {
               </button>
             </div>
 
-            {/* Bold 2-Column Tool Launcher Grid */}
-            <div className="grid grid-cols-2 gap-2.5">
+            {!isInstalled && isInstallable && (
               <button
                 type="button"
                 onClick={() => {
-                  setActiveTab('scout');
                   setMoreDrawerOpen(false);
+                  install();
                 }}
-                className={`flex min-h-[64px] items-center gap-3 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] cursor-pointer ${
-                  activeTab === 'scout'
-                    ? 'border-emerald-400/60 bg-emerald-500/14 text-white'
-                    : 'border-slate-800 bg-slate-900/85 text-slate-100'
-                }`}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl border border-emerald-500/35 bg-emerald-500/12 px-4 py-3 text-sm font-bold text-emerald-300 active:scale-[0.98] cursor-pointer"
               >
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-                  <Search className="h-5 w-5" />
-                </span>
-                <div className="min-w-0">
-                  <span className="block font-display text-sm font-bold leading-tight truncate">
-                    Scout
-                  </span>
-                  <span className="block text-[11px] text-slate-400 truncate">Prices &amp; xP</span>
-                </div>
+                <Download className="h-4 w-4" />
+                Install FPL Oracle App
               </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('leagues');
-                  setMoreDrawerOpen(false);
-                }}
-                className={`flex min-h-[64px] items-center gap-3 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] cursor-pointer ${
-                  activeTab === 'leagues'
-                    ? 'border-emerald-400/60 bg-emerald-500/14 text-white'
-                    : 'border-slate-800 bg-slate-900/85 text-slate-100'
-                }`}
-              >
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
-                  <Trophy className="h-5 w-5" />
-                </span>
-                <div className="min-w-0">
-                  <span className="block font-display text-sm font-bold leading-tight truncate">
-                    Leagues
-                  </span>
-                  <span className="block text-[11px] text-slate-400 truncate">Rival Spy</span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('copilot');
-                  setMoreDrawerOpen(false);
-                }}
-                className={`flex min-h-[64px] items-center gap-3 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] cursor-pointer ${
-                  activeTab === 'copilot'
-                    ? 'border-emerald-400/60 bg-emerald-500/14 text-white'
-                    : 'border-slate-800 bg-slate-900/85 text-slate-100'
-                }`}
-              >
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-400">
-                  <Bot className="h-5 w-5" />
-                </span>
-                <div className="min-w-0">
-                  <span className="block font-display text-sm font-bold leading-tight truncate">
-                    Copilot
-                  </span>
-                  <span className="block text-[11px] text-slate-400 truncate">AI Strategy</span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('guide');
-                  setMoreDrawerOpen(false);
-                }}
-                className={`flex min-h-[64px] items-center gap-3 rounded-2xl border px-3.5 py-3 text-left transition-all active:scale-[0.98] cursor-pointer ${
-                  activeTab === 'guide'
-                    ? 'border-emerald-400/60 bg-emerald-500/14 text-white'
-                    : 'border-slate-800 bg-slate-900/85 text-slate-100'
-                }`}
-              >
-                <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-500/15 text-indigo-300">
-                  <BookOpen className="h-5 w-5" />
-                </span>
-                <div className="min-w-0">
-                  <span className="block font-display text-sm font-bold leading-tight truncate">
-                    Guide
-                  </span>
-                  <span className="block text-[11px] text-slate-400 truncate">Install App</span>
-                </div>
-              </button>
-            </div>
-
-            {/* Points Rules Row */}
-            <button
-              type="button"
-              onClick={() => {
-                setScoringRulesOpen(true);
-                setMoreDrawerOpen(false);
-              }}
-              className="flex min-h-[48px] w-full items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900/80 px-4 py-3 text-left text-sm font-semibold text-white active:scale-[0.99] cursor-pointer"
-            >
-              <span className="flex items-center gap-3">
-                <BookOpen className="h-4.5 w-4.5 text-emerald-400" />
-                FPL Points &amp; Scoring Rules
-              </span>
-              <span className="font-mono text-xs text-slate-400">Open</span>
-            </button>
+            )}
 
             {isAdmin && (
               <button
@@ -1435,9 +1358,12 @@ function AppShell() {
         open={upgradeOpen}
         userId={authUser.id}
         lockedFeatureContext={lockedContext}
-        existingReceipt={proReceipt}
+        existingReceipt={activePaymentSim ? simReceipt : proReceipt}
         defaultEmail={authUser.email}
         defaultName={authUser.fullName}
+        canUsePaymentSim={isAdmin}
+        paymentSimEnabled={activePaymentSim}
+        onTogglePaymentSim={(nextVal) => handleTogglePaymentSim(nextVal, false)}
         canStartFreeTrial={canStartFreeTrial}
         isTrialActive={isTrialActive}
         isTrialExpired={isTrialExpired}
@@ -1472,9 +1398,6 @@ function AppShell() {
           setAdminSkippedOnboarding(false);
         }}
       />
-
-      {/* FPL POINTS DISTRIBUTION & SCORING RULES POPUP */}
-      <ScoringRulesModal open={scoringRulesOpen} onClose={() => setScoringRulesOpen(false)} />
     </div>
   );
 }

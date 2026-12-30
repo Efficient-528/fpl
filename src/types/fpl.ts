@@ -132,6 +132,10 @@ export interface ManagerProfile {
   miniLeague: MiniLeagueData;
   leagues: ManagerLeagueSummary[];
   isLiveSynced: boolean;
+  startedEvent?: number;
+  picksEvent?: number | null;
+  picksStatus?: 'synced' | 'awaiting_first_deadline' | 'unavailable';
+  picksNotice?: string;
 }
 
 export interface BootstrapPayload {
@@ -216,6 +220,7 @@ export interface PaymentReceipt {
   currency: BillingCurrency;
   email: string;
   channel: 'Card' | 'Bank Transfer' | 'USSD' | 'Apple / Google Pay' | 'Direct Bank Transfer';
+  gateway?: 'paystack' | 'lemonsqueezy' | 'direct_transfer';
   merchantName: string;
   paidAt: string;
   mode: 'live' | 'test';
@@ -225,20 +230,16 @@ export interface PaymentReceipt {
 }
 
 export interface PaymentConfigResponse {
-  gateway: 'paystack';
+  gateway: 'paystack' | 'hybrid';
   liveConfigured: boolean;
   isPaystackTestKey: boolean;
+  lemonSqueezyConfigured: boolean;
   stripeConfigured: boolean;
   merchantName: string;
   supportEmail: string;
   hasWhatsappAccess: boolean;
   hasBookingAccess: boolean;
   supportedCurrencies?: BillingCurrency[];
-  corporateBank: {
-    bankName: string;
-    accountNumber: string;
-    accountName: string;
-  };
 }
 
 export interface DirectTransferClaim {
@@ -342,9 +343,97 @@ export type TabId =
   | 'squad'
   | 'live'
   | 'ai'
-  | 'sim'
-  | 'scout'
   | 'leagues'
   | 'copilot'
-  | 'guide'
   | 'admin';
+
+export interface PlayerH2HMatch {
+  round: number;
+  opponentId: number;
+  opponentShort: string;
+  opponentName: string;
+  wasHome: boolean;
+  scoreline: string;
+  result: 'W' | 'D' | 'L';
+  minutes: number;
+  points: number;
+  goals: number;
+  assists: number;
+  cleanSheets: number;
+  goalsConceded: number;
+  bonus: number;
+  bps: number;
+  xG: number;
+  xA: number;
+  xGI: number;
+  kickoffTime: string;
+}
+
+export interface ClubH2HMatch {
+  round: number;
+  wasHome: boolean;
+  opponentShort: string;
+  scoreline: string;
+  result: 'W' | 'D' | 'L';
+  kickoffTime: string;
+}
+
+export interface PlayerPastSeason {
+  seasonName: string;
+  totalPoints: number;
+  minutes: number;
+  goals: number;
+  assists: number;
+  cleanSheets: number;
+}
+
+export type H2HVerdictTone = 'strong_pick' | 'solid_pick' | 'risky_pick' | 'avoid';
+
+export interface PlayerH2HReport {
+  playerId: number;
+  isLive: boolean;
+  nextFixture: {
+    event: number;
+    opponentId: number;
+    opponentName: string;
+    opponentShort: string;
+    isHome: boolean;
+    difficulty: 1 | 2 | 3 | 4 | 5;
+    isBlank: boolean;
+    kickoffTime: string;
+  } | null;
+  h2hMatches: PlayerH2HMatch[];
+  clubH2hMatches: ClubH2HMatch[];
+  h2hSummary: {
+    matchesPlayed: number;
+    totalPoints: number;
+    avgPoints: number;
+    goals: number;
+    assists: number;
+    cleanSheets: number;
+    avgMinutes: number;
+    totalXgi: number;
+  };
+  venueSplit: {
+    homeMatches: number;
+    homeAvgPts: number;
+    awayMatches: number;
+    awayAvgPts: number;
+    nextVenueAvgPts: number;
+    nextVenueLabel: 'Home' | 'Away';
+  };
+  fdrTierSplit: {
+    targetDifficulty: number;
+    matchesPlayed: number;
+    avgPoints: number;
+  };
+  recentMatches: PlayerH2HMatch[];
+  last5AvgPts: number;
+  seasonAvgPts: number;
+  seasonMatchesPlayed: number;
+  pastSeasons: PlayerPastSeason[];
+  verdict: H2HVerdictTone;
+  verdictLabel: string;
+  verdictSummary: string;
+  reasons: string[];
+}

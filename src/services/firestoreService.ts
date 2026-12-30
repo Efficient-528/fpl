@@ -451,7 +451,7 @@ export async function fetchAllPaymentsAdmin(): Promise<AdminRevenueTransaction[]
         channel:
           typeof data.channel === 'string'
             ? (data.channel as PaymentReceipt['channel'])
-            : 'Direct Bank Transfer',
+            : 'Card',
         paidAt: toIsoString(data.createdAt),
         mode: data.mode === 'test' ? 'test' : 'live',
       };
@@ -664,7 +664,7 @@ export async function adminToggleUserPro(
       planId,
       planName,
       amountNgn,
-      channel: 'Direct Bank Transfer',
+      channel: 'Card',
       merchantName: merchantName.slice(0, 100),
       billingTerms,
       mode: 'live',

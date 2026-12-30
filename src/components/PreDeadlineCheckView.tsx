@@ -24,7 +24,7 @@ interface PreDeadlineCheckViewProps {
   teamsById: Map<number, FPLTeam>;
   isPro: boolean;
   onApplyOptimalBench: () => void;
-  onOpenSim: () => void;
+  onFixOnPitch: () => void;
   onRequestPro: (featureLabel: string) => void;
 }
 
@@ -73,7 +73,7 @@ export const PreDeadlineCheckView: React.FC<PreDeadlineCheckViewProps> = ({
   teamsById,
   isPro,
   onApplyOptimalBench,
-  onOpenSim,
+  onFixOnPitch,
   onRequestPro,
 }) => {
   const allClear = audit.totalIssues === 0;
@@ -147,10 +147,10 @@ export const PreDeadlineCheckView: React.FC<PreDeadlineCheckViewProps> = ({
             {(audit.flaggedStarters.length > 0 || audit.blankStarters.length > 0) && (
               <button
                 type="button"
-                onClick={onOpenSim}
+                onClick={onFixOnPitch}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 hover:bg-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 transition-colors whitespace-nowrap cursor-pointer"
               >
-                Open Transfer Sim
+                Fix on Pitch
                 <ArrowRight className="h-3.5 w-3.5" />
               </button>
             )}

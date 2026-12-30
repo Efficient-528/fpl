@@ -1,43 +1,36 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Check,
   CheckCircle2,
   Clapperboard,
   Clock,
-  Copy,
   Crown,
   Eye,
   EyeOff,
-  MessageSquareText,
   RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
   Users,
   Wallet,
-  XCircle,
 } from 'lucide-react';
 import {
-  adminDecideTransferClaim,
   adminDeleteUserAccount,
   adminSetUserRole,
   adminToggleUserPro,
   adminUpdateUserFplId,
   computeAdminRevenueSummary,
   fetchAllPaymentsAdmin,
-  fetchAllTransferClaimsAdmin,
   fetchAllUsersAdmin,
 } from '../services/firestoreService.ts';
 import type {
   AdminRevenueTransaction,
   AuthUser,
-  DirectTransferClaim,
   PaymentConfigResponse,
   PlanId,
 } from '../types/fpl.ts';
 import { PromoReelStudio } from './PromoReelStudio.tsx';
 
-export type AdminSection = 'transfers' | 'users' | 'credits' | 'promo';
+export type AdminSection = 'users' | 'credits' | 'promo';
 
 interface AdminPanelViewProps {
   currentUser: AuthUser;
@@ -50,7 +43,7 @@ function formatNaira(amount: number): string {
 
 export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   currentUser,
-  initialSection = 'transfers',
+  initialSection = 'users',
 }) => {
   const [section, setSection] = useState<AdminSection>(initialSection);
 
@@ -58,38 +51,32 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     setSection(initialSection);
   }, [initialSection]);
   const [users, setUsers] = useState<AuthUser[]>([]);
-  const [claims, setClaims] = useState<Array<DirectTransferClaim & { userId: string }>>([]);
   const [payments, setPayments] = useState<AdminRevenueTransaction[]>([]);
   const [paymentConfig, setPaymentConfig] = useState<PaymentConfigResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [hideBalance, setHideBalance] = useState(false);
 
   // Filters & search
-  const [claimFilter, setClaimFilter] = useState<'all' | 'pending_verification' | 'confirmed' | 'rejected'>('all');
   const [userSearch, setUserSearch] = useState('');
   const [userTierFilter, setUserTierFilter] = useState<'all' | 'pro' | 'renewal_due'>('all');
   const [txSearch, setTxSearch] = useState('');
-  const [txChannelFilter, setTxChannelFilter] = useState<'all' | 'bank' | 'paystack'>('all');
+  const [txPlanFilter, setTxPlanFilter] = useState<'all' | 'monthly' | 'season'>('all');
 
   // Action states
-  const [busyClaimId, setBusyClaimId] = useState<string | null>(null);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [grantPlanByUser, setGrantPlanByUser] = useState<Record<string, PlanId>>({});
   const [editingFplId, setEditingFplId] = useState<Record<string, string>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [userList, claimList, paymentList] = await Promise.all([
+      const [userList, paymentList] = await Promise.all([
         fetchAllUsersAdmin(),
-        fetchAllTransferClaimsAdmin(),
         fetchAllPaymentsAdmin(),
       ]);
       setUsers(userList);
-      setClaims(claimList);
       setPayments(paymentList);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : 'Unable to sync admin records.');
@@ -109,8 +96,8 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
   }, [loadAll]);
 
   const revenue = useMemo(
-    () => computeAdminRevenueSummary(payments, claims, users),
-    [payments, claims, users]
+    () => computeAdminRevenueSummary(payments, [], users),
+    [payments, users]
   );
 
   // Latest confirmed payment per email for accurate 30-day Monthly Pass renewal tracking
@@ -189,34 +176,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     [users, getRenewalInfo]
   );
 
-  const bank = paymentConfig?.corporateBank ?? {
-    bankName: 'OPAY',
-    accountNumber: '9133506422',
-    accountName: 'Abdullah Ademola Muideen Salaudeen',
-  };
-
   const merchantName = paymentConfig?.merchantName ?? 'FPL Oracle';
-
-  const handleClaimDecision = async (
-    claim: DirectTransferClaim & { userId: string },
-    decision: 'confirm' | 'reject'
-  ) => {
-    setBusyClaimId(claim.claimId);
-    setFeedback(null);
-    try {
-      await adminDecideTransferClaim(claim, decision, merchantName);
-      await loadAll();
-      setFeedback(
-        decision === 'confirm'
-          ? `Confirmed ${formatNaira(claim.amountNgn)} from ${claim.fullName} — Pro unlocked & balance updated.`
-          : `Marked ${claim.claimId} as credit not received yet.`
-      );
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to update transfer claim.');
-    } finally {
-      setBusyClaimId(null);
-    }
-  };
 
   const handleTogglePro = async (target: AuthUser) => {
     setBusyUserId(target.id);
@@ -288,13 +248,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     }
   };
 
-  const copyScript = (id: string, text: string) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-    setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 1800);
-  };
-
-  const filteredClaims = claims.filter((c) => claimFilter === 'all' || c.status === claimFilter);
   const filteredUsers = users.filter((u) => {
     if (!userSearch.trim()) return true;
     const q = userSearch.toLowerCase();
@@ -306,8 +259,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
     );
   });
   const filteredTransactions = revenue.transactions.filter((tx) => {
-    if (txChannelFilter === 'bank' && tx.channel !== 'Direct Bank Transfer') return false;
-    if (txChannelFilter === 'paystack' && tx.channel === 'Direct Bank Transfer') return false;
+    if (txPlanFilter !== 'all' && tx.planId !== txPlanFilter) return false;
     if (!txSearch.trim()) return true;
     const q = txSearch.toLowerCase();
     return (
@@ -316,29 +268,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
       tx.planName.toLowerCase().includes(q)
     );
   });
-
-  const scripts = [
-    {
-      id: 'script_upfront',
-      title: '1. Explaining Upfront Payment (Reassuring First-Time Buyers)',
-      body: `Hello! Thank you for reaching out to ${merchantName}. To keep support fast and dedicated for serious FPL managers, Pro access is confirmed upfront (₦1,000/month or ₦6,500 full season). You can transfer directly to our verified ${bank.bankName} account (${bank.accountNumber} — ${bank.accountName}) inside the app, and as soon as it reflects, your Pro pass unlocks automatically.`,
-    },
-    {
-      id: 'script_transfer',
-      title: '2. Direct Bank Transfer Details',
-      body: `No problem at all! Please transfer to our verified account:\nBank: ${bank.bankName}\nAccount Number: ${bank.accountNumber}\nAccount Name: ${bank.accountName}\n\nAfter transferring, submit your exact Sender Account Name inside the app so I can confirm credit on my bank app (usually 2–5 minutes) and unlock your Pro account immediately.`,
-    },
-    {
-      id: 'script_confirmed',
-      title: '3. Confirming Receipt & Letting Them Through',
-      body: `Payment confirmed! Thank you — I have verified your credit on my ${bank.bankName} app and unlocked your ${merchantName} Pro account. Refresh your dashboard and enjoy full access to AI Transfer Planner, Captaincy Odds, and unlimited Copilot!`,
-    },
-    {
-      id: 'script_pending',
-      title: '4. Handling Pending / Unconfirmed Transfer Politely',
-      body: `Thank you for sending your transfer details. Nigerian bank networks sometimes take 5–15 minutes to settle. I have checked my live ${bank.bankName} app and the credit hasn't dropped yet — please share your Bank Session ID so I can monitor it and unlock your Pro pass the second it arrives.`,
-    },
-  ];
 
   return (
     <div className="space-y-6">
@@ -357,21 +286,6 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-800 bg-slate-900/90 p-1">
-            <button
-              type="button"
-              onClick={() => setSection('transfers')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                section === 'transfers'
-                  ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-inset ring-emerald-500/30'
-                  : 'text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <ShieldCheck className="h-3.5 w-3.5" />
-              Confirm Transfers
-              {revenue.pendingTransfersCount > 0 && (
-                <span className="font-mono text-amber-300">({revenue.pendingTransfersCount})</span>
-              )}
-            </button>
             <button
               type="button"
               onClick={() => setSection('users')}
@@ -456,16 +370,28 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           </div>
 
           <div className="text-left sm:text-right space-y-1 text-xs">
-            <p className="text-slate-400">Verified Payout Account</p>
-            <p className="font-mono font-bold text-white">
-              {bank.bankName} · {bank.accountNumber}
+            <p className="text-slate-400">Automated Gateways</p>
+            <p className="font-mono font-semibold text-white">
+              Paystack (NGN):{' '}
+              <span className={paymentConfig?.liveConfigured ? 'text-emerald-400' : 'text-amber-300'}>
+                {paymentConfig?.liveConfigured ? 'Active' : 'Setup Needed'}
+              </span>
             </p>
-            <p className="text-slate-400">{bank.accountName}</p>
+            <p className="font-mono font-semibold text-white">
+              Lemon Squeezy (USD/GBP):{' '}
+              <span
+                className={
+                  paymentConfig?.lemonSqueezyConfigured ? 'text-emerald-400' : 'text-amber-300'
+                }
+              >
+                {paymentConfig?.lemonSqueezyConfigured ? 'Active' : 'Setup Needed'}
+              </span>
+            </p>
           </div>
         </div>
 
         {/* Clean Hairline Earnings Breakdown Strip Inside the Black Balance Box */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 border-t border-slate-800/80 pt-4 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 border-t border-slate-800/80 pt-4 text-xs">
           <div>
             <p className="text-slate-400">Active Pro Users</p>
             <p className="mt-1 font-mono text-lg font-bold text-emerald-400 tabular-nums">
@@ -482,32 +408,23 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           </div>
 
           <div>
-            <p className="text-slate-400">OPAY Bank Transfers</p>
-            <p className="mt-1 font-mono text-lg font-bold text-white tabular-nums">
-              {hideBalance ? '₦••••' : formatNaira(revenue.bankTransferRevenueNgn)}
-            </p>
-            <p className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-              {revenue.bankTransferCount} confirmed · ₦0 fees
-            </p>
-          </div>
-
-          <div>
-            <p className="text-slate-400">Paystack Instant</p>
+            <p className="text-slate-400">Confirmed Payments</p>
             <p className="mt-1 font-mono text-lg font-bold text-sky-300 tabular-nums">
-              {hideBalance ? '₦••••' : formatNaira(revenue.paystackRevenueNgn)}
+              {hideBalance ? '₦••••' : formatNaira(revenue.totalConfirmedNgn)}
             </p>
             <p className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-              {revenue.paystackCount} paid · Est. fee {hideBalance ? '₦••' : formatNaira(revenue.estimatedPaystackFeesNgn)}
+              {revenue.totalTransactions} verified · Est. fees{' '}
+              {hideBalance ? '₦••' : formatNaira(revenue.estimatedPaystackFeesNgn)}
             </p>
           </div>
 
           <div>
-            <p className="text-slate-400">Pending Bank Check</p>
-            <p className="mt-1 font-mono text-lg font-bold text-amber-300 tabular-nums">
-              {hideBalance ? '₦••••' : formatNaira(revenue.pendingTransfersNgn)}
+            <p className="text-slate-400">Today&apos;s Revenue</p>
+            <p className="mt-1 font-mono text-lg font-bold text-white tabular-nums">
+              {hideBalance ? '₦••••' : formatNaira(revenue.todayRevenueNgn)}
             </p>
             <p className="mt-0.5 font-mono text-[11px] text-slate-400 tabular-nums">
-              {revenue.pendingTransfersCount} waiting · Today {hideBalance ? '₦••' : formatNaira(revenue.todayRevenueNgn)}
+              {revenue.todayCount} {revenue.todayCount === 1 ? 'payment' : 'payments'} today
             </p>
           </div>
         </div>
@@ -520,170 +437,7 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
         </div>
       )}
 
-      {/* TAB 1: BANK TRANSFER CONFIRMATION QUEUE + WHATSAPP SCRIPTS */}
-      {section === 'transfers' && (
-        <div className="space-y-6">
-          <section className="rounded-xl border border-slate-800 bg-[#11192C] p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-sm font-bold text-white">
-                  Incoming OPAY Bank Transfers
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Verify credit on your live {bank.bankName} app first, then click Confirm to unlock Pro instantly and credit your balance.
-                </p>
-              </div>
-
-              <div className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950 p-1">
-                {(
-                  [
-                    { id: 'all', label: 'All' },
-                    { id: 'pending_verification', label: 'Pending' },
-                    { id: 'confirmed', label: 'Confirmed' },
-                    { id: 'rejected', label: 'Not Received' },
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setClaimFilter(tab.id)}
-                    className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                      claimFilter === tab.id
-                        ? 'bg-slate-800 text-white'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {filteredClaims.length === 0 ? (
-              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-8 text-center space-y-2">
-                <Clock className="mx-auto h-6 w-6 text-slate-500" />
-                <p className="text-sm font-medium text-slate-200">No bank transfer requests in this view</p>
-                <p className="text-xs text-slate-400 max-w-md mx-auto">
-                  Whenever a user sends money to your {bank.bankName} account and submits their transfer details, it appears here immediately for your 1-click confirmation.
-                </p>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-800/80">
-                {filteredClaims.map((claim) => (
-                  <div
-                    key={claim.claimId}
-                    className="py-4 first:pt-1 last:pb-1 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-bold text-white">{claim.claimId}</span>
-                        <span className="text-slate-500">·</span>
-                        <span className="font-mono font-bold text-emerald-400 tabular-nums">
-                          {formatNaira(claim.amountNgn)}
-                        </span>
-                        <span className="text-slate-500">·</span>
-                        <span className="text-slate-300">{claim.planName}</span>
-                        <span className="text-slate-500">·</span>
-                        <span
-                          className={`font-semibold ${
-                            claim.status === 'confirmed'
-                              ? 'text-emerald-400'
-                              : claim.status === 'rejected'
-                              ? 'text-rose-400'
-                              : 'text-amber-300'
-                          }`}
-                        >
-                          {claim.status === 'confirmed'
-                            ? 'Confirmed & Pro Unlocked'
-                            : claim.status === 'rejected'
-                            ? 'Not Received Yet'
-                            : 'Awaiting Your Confirmation'}
-                        </span>
-                      </div>
-                      <p className="text-slate-300">
-                        Customer: <strong className="text-white">{claim.fullName}</strong> ({claim.email}) · WhatsApp:{' '}
-                        <span className="font-mono text-sky-300">{claim.whatsappNumber}</span>
-                      </p>
-                      <p className="text-slate-400">
-                        Sender Account: <strong className="text-slate-200">{claim.senderAccountName}</strong> via{' '}
-                        <strong className="text-slate-200">{claim.bankUsed}</strong>
-                        {claim.receiptFileName ? ` · Ref/Note: ${claim.receiptFileName}` : ''}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {claim.status !== 'confirmed' && (
-                        <button
-                          type="button"
-                          disabled={busyClaimId === claim.claimId}
-                          onClick={() => handleClaimDecision(claim, 'confirm')}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2 text-xs font-bold text-slate-950 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          {busyClaimId === claim.claimId
-                            ? 'Confirming...'
-                            : 'Confirm Credit & Unlock Pro'}
-                        </button>
-                      )}
-                      {claim.status === 'pending_verification' && (
-                        <button
-                          type="button"
-                          disabled={busyClaimId === claim.claimId}
-                          onClick={() => handleClaimDecision(claim, 'reject')}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-950/30 hover:bg-rose-900/40 px-3 py-2 text-xs font-semibold text-rose-300 disabled:opacity-60 whitespace-nowrap cursor-pointer"
-                        >
-                          <XCircle className="h-3.5 w-3.5" />
-                          Not Received
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* Copyable WhatsApp Scripts */}
-          <section className="rounded-xl border border-slate-800 bg-[#11192C] p-5 space-y-4">
-            <h2 className="font-display text-sm font-bold text-white flex items-center gap-2">
-              <MessageSquareText className="h-4 w-4 text-sky-400" />
-              Ready-to-Use WhatsApp Scripts
-            </h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {scripts.map((s) => (
-                <div
-                  key={s.id}
-                  className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 flex flex-col justify-between gap-3"
-                >
-                  <div className="space-y-1.5">
-                    <p className="text-xs font-semibold text-white">{s.title}</p>
-                    <p className="text-xs text-slate-400 whitespace-pre-line leading-relaxed">{s.body}</p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => copyScript(s.id, s.body)}
-                    className="self-start inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-[11px] font-medium text-slate-200 cursor-pointer"
-                  >
-                    {copiedId === s.id ? (
-                      <>
-                        <Check className="h-3 w-3 text-emerald-400" />
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy className="h-3 w-3" />
-                        Copy Script
-                      </>
-                    )}
-                  </button>
-                </div>
-              ))}
-            </div>
-          </section>
-        </div>
-      )}
-
-      {/* TAB 2: MANAGERS & PRO ACCESS */}
+      {/* TAB 1: MANAGERS & PRO ACCESS */}
       {section === 'users' && (
         <section className="rounded-xl border border-slate-800 bg-[#11192C] p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -952,16 +706,16 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
               {(
                 [
                   { id: 'all', label: 'All Credits' },
-                  { id: 'bank', label: 'OPAY Transfer' },
-                  { id: 'paystack', label: 'Paystack' },
+                  { id: 'monthly', label: 'Monthly Pass' },
+                  { id: 'season', label: 'Season Pass' },
                 ] as const
               ).map((item) => (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setTxChannelFilter(item.id)}
+                  onClick={() => setTxPlanFilter(item.id)}
                   className={`rounded px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
-                    txChannelFilter === item.id
+                    txPlanFilter === item.id
                       ? 'bg-slate-800 text-white'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -986,9 +740,9 @@ export const AdminPanelView: React.FC<AdminPanelViewProps> = ({
           {filteredTransactions.length === 0 ? (
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-8 text-center space-y-2">
               <Wallet className="mx-auto h-6 w-6 text-slate-500" />
-              <p className="text-sm font-medium text-slate-200">No confirmed Naira credits yet</p>
+              <p className="text-sm font-medium text-slate-200">No confirmed credits yet</p>
               <p className="text-xs text-slate-400 max-w-md mx-auto">
-                As soon as you confirm a bank transfer or grant Pro to a paying customer, the credit appears here permanently and adds to your Balance box above.
+                Whenever a manager pays via Paystack or Lemon Squeezy, or you grant Pro access, the confirmed record appears here permanently.
               </p>
             </div>
           ) : (

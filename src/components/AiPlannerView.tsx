@@ -14,6 +14,7 @@ import {
   RotateCcw,
   Share2,
   Sparkles,
+  Swords,
 } from 'lucide-react';
 import type {
   BootstrapPayload,
@@ -34,6 +35,7 @@ import { buildChipPlanWhatsAppUrl, exportChipRoadmapPng } from '../utils/shareCa
 import { FdrBadge, TeamNewsBadge } from './PlayerBadges.tsx';
 import { CaptainShieldSwordPanel } from './CaptainShieldSwordPanel.tsx';
 import { FixtureSwingRotationPanel } from './FixtureSwingRotationPanel.tsx';
+import { PlayerH2HModal } from './PlayerH2HModal.tsx';
 
 interface AiPlannerViewProps {
   bootstrap: BootstrapPayload;
@@ -80,6 +82,10 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
 }) => {
   const [generatedNote, setGeneratedNote] = useState<string | null>(null);
   const [syncingPl, setSyncingPl] = useState(false);
+  const [h2hView, setH2hView] = useState<{
+    player: FPLPlayer;
+    compareWithPlayer?: FPLPlayer | null;
+  } | null>(null);
   const [availableChips, setAvailableChips] = useState<Record<ChipKey, boolean>>(DEFAULT_AVAILABLE_CHIPS);
   const [officialChips, setOfficialChips] = useState<Record<ChipKey, boolean> | null>(null);
   const [playedChipGw, setPlayedChipGw] = useState<Partial<Record<ChipKey, number>>>({});
@@ -731,14 +737,31 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
 
                         <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <span className={`font-medium ${urgencyColor}`}>{urgencyLabel}</span>
-                          <span className="font-mono text-slate-400 tabular-nums">
-                            {Math.round(move.priceDelta) > 0
-                              ? `Cost £${formatWhole(move.priceDelta)}m`
-                              : Math.round(move.priceDelta) < 0
-                              ? `Frees £${formatWhole(Math.abs(move.priceDelta))}m`
-                              : 'Even swap'}{' '}
-                            · Bank after: £{formatWhole(move.remainingBankAfter)}m
-                          </span>
+                          <div className="flex items-center gap-2.5">
+                            <span className="font-mono text-slate-400 tabular-nums">
+                              {Math.round(move.priceDelta) > 0
+                                ? `Cost £${formatWhole(move.priceDelta)}m`
+                                : Math.round(move.priceDelta) < 0
+                                ? `Frees £${formatWhole(Math.abs(move.priceDelta))}m`
+                                : 'Even swap'}{' '}
+                              · Bank after: £{formatWhole(move.remainingBankAfter)}m
+                            </span>
+                            {!locked && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setH2hView({
+                                    player: move.inPlayer,
+                                    compareWithPlayer: move.outPlayer,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/12 hover:bg-sky-500/25 px-2 py-1 text-[11px] font-bold text-sky-300 transition-colors whitespace-nowrap cursor-pointer"
+                              >
+                                <Swords className="h-3 w-3 shrink-0" />
+                                Compare H2H
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         <p className="mt-1.5 text-xs text-slate-400 leading-relaxed">
@@ -816,7 +839,7 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                       {nextFix && (
                         <FdrBadge
                           opponentShort={nextFix.opponentShort}
@@ -828,6 +851,17 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
                       <span className="font-mono text-sm font-bold text-emerald-400 tabular-nums">
                         {formatPointsRange(item.doubledXpts)} xP
                       </span>
+                      {!locked && (
+                        <button
+                          type="button"
+                          onClick={() => setH2hView({ player: item.player })}
+                          title={`Head-to-Head stats for ${item.player.webName}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 hover:border-sky-500/50 hover:text-sky-300 px-2 py-1 text-[11px] font-semibold text-slate-300 transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Swords className="h-3 w-3 shrink-0" />
+                          H2H
+                        </button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -943,6 +977,16 @@ export const AiPlannerView: React.FC<AiPlannerViewProps> = ({
         teamsById={teamsById}
         isPro={isPro}
         onRequestPro={onRequestPro}
+      />
+
+      {/* Head-to-Head Matchup & Transfer Comparison Modal */}
+      <PlayerH2HModal
+        open={h2hView !== null}
+        player={h2hView?.player ?? null}
+        compareWithPlayer={h2hView?.compareWithPlayer ?? null}
+        teamsById={teamsById}
+        nextGw={bootstrap.nextGw}
+        onClose={() => setH2hView(null)}
       />
     </div>
   );
